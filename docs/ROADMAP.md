@@ -232,6 +232,12 @@ kernels.
   DMA overlapped with compute, data layouts chosen for the matrix unit, and instruction scheduling across the
   units.
 
+**M. Memory budgets** (proposal, [MEMORY_BUDGETS.md](MEMORY_BUDGETS.md)). Peak memory computed at compile time
+from shapes, as a formula in the sizes not yet known; budgets in the language (`@memory(80 GiB)`) proved, refuted or
+checked at run time; recomputation and micro-batching to fit; fallback plans the runtime switches to instead of running
+out of memory; and for NovaQuantum, statevector sizes known exactly, allocated once, and limits checked before the
+circuit runs.
+
 **F. Later, as the steps above need them.** Strings and arrays as reference-counted heap values and `weak` fields
 for cycles; and the fixes listed in section 0. (Error recovery, one error per mistake with columns, is done: see
 [ERRORS.md](ERRORS.md) and DESIGN.md's diagnostics.)
