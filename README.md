@@ -21,6 +21,20 @@ tensors, autograd and GPU-cluster training built into the language. **NovaComp**
 it: a browser editor that compiles and runs Nova in sandboxed containers, streams the output back, and
 includes an AI coding assistant.
 
+> **Where development continues:** [NovaQuantum](https://github.com/parhitmtech/NovaQuantum) carries this
+> repository's full history and goes further. Its additions:
+> - the MLIR compiler: Nova as an SSA dialect, compiled through LLVM to native code and checked against the
+>   interpreter in CI;
+> - quantum circuits compiled for neutral-atom hardware;
+> - memory budgets known at compile time, with autodiff in the compiler;
+> - GPU kernels written in Nova and compiled through Triton;
+> - language models and vector search ([NovaLM](https://github.com/parhitmtech/NovaLM),
+>   [NovaDB](https://github.com/parhitmtech/NovaDB)).
+>
+> This repository is the language, its interpreter and the NovaComp IDE, and the
+> [Nova Compiler](https://marketplace.visualstudio.com/items?itemName=parhitmathur.nova-programming-language) extension
+> is released from here.
+
 > **Interactive showcase:** [`docs/showcase/index.html`](docs/showcase/index.html) is a single-file page with a
 > live compiler walkthrough, a clickable architecture map and the benchmark charts. Open it in a browser, or
 > serve it with GitHub Pages (Settings → Pages → `main` / `docs`) at `https://parhitmtech.github.io/Nova/showcase/`.
@@ -321,7 +335,7 @@ flowchart TB
     end
     subgraph now["🚧 Now"]
         direction LR
-        C["C · Nova IR as an MLIR dialect, in SSA<br/>→ LLVM for native code · → linalg for GPU code"]
+        C["Continued in NovaQuantum:<br/>MLIR · quantum · kernels · LLMs"]
     end
     subgraph next["Next"]
         direction LR
@@ -345,13 +359,20 @@ new lexer, a flat parse tree, a separate check pass, and lowering to the IR); ba
 broadcasting, forward and backward; GPU matmul kernels in CUDA and Triton, measured on A100s; and a
 [design record](docs/DESIGN.md) of the decisions so far.
 
-**Now:** Nova IR as an MLIR dialect in SSA form. Its first slice is in `compiler/mlir/`: `!nova.tensor`,
-`nova.zeros`, `nova.matmul` and `nova.print`, a `nova-opt` driver, and lit/FileCheck tests. `nova-lower` already
-lowers checked Nova programs into it: control flow as `scf`, functions and calls as `func`, and tensors as nova
-ops. From there it lowers to native code through LLVM and to GPU code through `linalg`.
+**Since then, in [NovaQuantum](https://github.com/parhitmtech/NovaQuantum):**
+- **C:** Nova IR as an MLIR dialect in SSA form, compiled through LLVM to native code, every compiled program checked
+  against the interpreter;
+- **Q:** quantum circuits compiled for a neutral-atom machine, with a machine description, zones, fidelity budgets and
+  gradients;
+- **M:** peak memory and `@memory` budgets at compile time, autodiff in the compiler, recomputation and
+  micro-batching;
+- **D1–D2:** `@kernel` functions lowered to Triton IR; the matmul written in Nova, software-pipelined and on tensor
+  cores;
+- **NovaLM and NovaDB:** language models (a paged KV cache) and vector search for Nova.
 
-**Next:** a tile-level kernel language lowered to Triton, then a Triton backend for a simulated AI accelerator.
-The full plan is in [docs/ROADMAP.md](docs/ROADMAP.md).
+**Next, there:** FlashAttention's forward pass and paged decode attention written in Nova, NovaLM on the GPU, then a
+Triton backend for a simulated AI accelerator. The full plan is in NovaQuantum's
+[docs/ROADMAP.md](https://github.com/parhitmtech/NovaQuantum/blob/main/docs/ROADMAP.md).
 
 <details>
 <summary><b>Known gaps today</b></summary>
