@@ -32,7 +32,9 @@ export NCCL_LIB
 echo; echo "== The ring's schedule on the CPU"
 make check
 make clean >/dev/null; make ARCH="${ARCH:-sm_80}"
-for n in 2 4; do
+status=0
+for n in 2 4; do  # both, even if one fails
     echo; echo "== $n GPUs"
-    ./dist_bench --ranks $n
+    ./dist_bench --ranks $n || status=1
 done
+exit $status
