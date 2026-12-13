@@ -6,3 +6,7 @@ dropin_*.txt
 qsim-*.out
 *.o
 *.a
+# The collectives (dist/, make)
+dist/ring_check
+dist/dist_bench
+dist/nova-dist-*.out
