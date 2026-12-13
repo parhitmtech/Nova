@@ -4,7 +4,7 @@
 # (for P5), then the CPU check of the schedule, then dist_bench at 2 and 4 GPUs. The output lands in
 # nova-dist-<job id>.out here.
 #SBATCH --job-name=nova-dist
-#SBATCH -- partition=public
+#SBATCH --partition=public
 #SBATCH --qos=public
 #SBATCH --nodes=1
 #SBATCH --gres=gpu:a100:4
