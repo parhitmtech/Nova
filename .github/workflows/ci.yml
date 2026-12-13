@@ -112,6 +112,12 @@ jobs:
         env:
           ASAN_OPTIONS: detect_leaks=0
           UBSAN_OPTIONS: print_stacktrace=1,halt_on_error=1
+      - name: The collectives' ring schedule (P1), plain and under sanitizers
+        run: |
+          make -C mlir/runtime/gpu/dist check
+          clang -std=c11 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all \
+            mlir/runtime/gpu/dist/ring.c mlir/runtime/gpu/dist/ring_check.c -o /tmp/ring_check_san
+          /tmp/ring_check_san
 
   # The front end runs on every keystroke in an editor, so no input may crash it: libFuzzer feeds it changed
   # versions of the golden tests and the standard library, under ASan and UBSan, for two minutes per pull request.
