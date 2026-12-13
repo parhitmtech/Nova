@@ -103,6 +103,9 @@ static void fill(nova_dist_op op, float** b, std::vector<float> &host, size_t n,
         }
         cudaSetDevice(r);
         cudaMemcpy(b[r], host.data(), n * sizeof(float), cudaMemcpyHostToDevice);
+        // A copy from pageable memory can return before it reaches the GPU, and both the ring and NCCL run on
+        // non-blocking streams, which do not wait for it: so wait here, or a collective reads a half-written buffer
+        cudaDeviceSynchronize();
     }
 }
 
