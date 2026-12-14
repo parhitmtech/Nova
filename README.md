@@ -650,6 +650,12 @@ memory budgets that choose ZeRO-style sharding, tensor parallelism as a compiler
   joined by NVLink it matches NCCL (68.5 against 73.9 GB/s for all-reduce at 1 GB, and faster from 1 to 4 MB). On
   four it reaches 75 GB/s against NCCL's 221: one ring uses 4 of each GPU's 12 NVLinks, and NCCL runs several rings
   over different links. That is the next step for the collectives.
+- **P2 is done.** `nova-compile --data-parallel=4` runs a training program as 4 ranks, each on a quarter of every
+  step's rows, with the gradients summed over the ranks. The compiler proves the step can be split (the analysis
+  micro-batching uses), and places each bucket of gradients where its last gradient is final, so its sum runs while
+  the backward pass goes on: PyTorch DDP's schedule, read off the IR instead of found by hooks. The weights equal one
+  rank's on the whole batch, and each rank needs half the memory. The ranks are threads for now, since compiled
+  tensor code runs on the CPU.
 
 **Next.** A Triton backend for a simulated AI accelerator (E).
 

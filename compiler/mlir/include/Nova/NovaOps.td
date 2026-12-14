@@ -277,6 +277,49 @@ def Nova_GradStepOp : Nova_Op<"grad_step", [TypesMatchWith<"the rate is the tens
     let assemblyFormat = "$tensor `,` $rate attr-dict `:` qualified(type($tensor))";                                
 }
 
+// ─────────────────────────────────────────────────────────────────────────────
+// Data parallelism (docs/DISTRIBUTED.md, P2). The program runs as N ranks, each the whole of main on its share of 
+// each training step's rows (--nova-data-parallel), and the ranks add up what they must agree on:
+//   %r = nova.rank                         this rank's number, 0 to N - 1
+//   nova.all_reduce %t                     t, in place, becomes the sum of every rank's t (the loss)
+//   nova.sync_grads %w1, %w2               after a backward: each tensor's gradient becomes the sum of every rank's.
+//                                          --nova-grad-buckets writes it out as the two below
+//   nova.grads_all_reduce %w2 {bucket}     starts summing these gradients (a bucket), while the program goes on 
+//   nova.grads_wait %w1, %w2               waits until every bucket started is summed 
+// Every rank runs the same collectives in the same order, so they meet; only rank 0 prints.
+// ─────────────────────────────────────────────────────────────────────────────
+
+def Nova_RankOp : Nova_Op<"rank", [Pure]> {
+    let summary = "this rank's number";
+    let results = (outs Index:$result);
+    let assemblyFormat = "attr-dict";
+    let builders = [OpBuilder<(ins), [{ build($_builder, $_state, $_builder.getIndexType()); }]>];
+}
+
+def Nova_AllReduceOp : Nova_Op<"all_reduce"> {
+    let summary = "a tensor summed over the ranks, in place";
+    let arguments = (ins Arg<Nova_TensorType, "", [MemRead, MemWrite]>:$tensor);
+    let assemblyFormat = "$tensor attr-dict `:` qualified(type($tensor))";
+}
+
+def Nova_SyncGradsOp : Nova_Op<"sync_grads"> {
+    let summary = "gradients summed over the ranks, before --nova-grad-buckets";
+    let arguments = (ins Arg<Variadic<Nova_TensorType>, "", [MemRead, MemWrite]>:$tensors);
+    let assemblyFormat = "$tensors attr-dict `:` qualified(type($tensors))";
+}
+
+def Nova_GradsAllReduceOp : Nova_Op<"grads_all_reduce"> {
+    let summary = "start summing a bucket of gradients over the ranks";
+    let arguments = (ins Arg<Variadic<Nova_TensorType>, "", [MemRead, MemWrite]>:$tensors, I64Attr:$bucket);
+    let assemblyFormat = "$tensors attr-dict `:` qualified(type($tensors))";
+}
+
+def Nova_GradsWaitOp : Nova_Op<"grads_wait"> {
+    let summary = "wait until every bucket started is summed";
+    let arguments = (ins Arg<Variadic<Nova_TensorType>, "", [MemRead, MemWrite]>:$tensors);
+    let assemblyFormat = "$tensors attr-dict `:` qualified(type($tensors))";
+}
+
 // The two ops --nova-autodiff needs that Nova has no name for:
 //   %o = nova.ones_like %t      a new tensor of ones, of t's shape: the loss's own gradient, where backward starts
 //  %s = nova.sum_to %g, %like   g summed to like's shape: a copy when they are equal, and the sum of g's rows when like 

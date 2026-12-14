@@ -77,8 +77,21 @@ void nova_check_divisor(int32_t line, int32_t divisor)
 // ─── Making tensors ─────────────────────────────────────────────────────────
 
 // The bytes of elements alive now, and the most there have been. With NOVA_MEMORY set, the program prints the peak as it
-// ends: the number --nova-memory-report predicts.
-static int64_t live_bytes, peak_bytes;
+// ends: the number --nova-memory-report predicts. Each thread has its own: a program run as ranks (nova_ranks.c) counts
+// each rank's tensors apart, as each GPU's memory would be.
+static _Thread_local int64_t live_bytes, peak_bytes;
+
+void nova_memory_counts(int64_t* peak, int64_t* live)
+{
+    *peak = peak_bytes;
+    *live = live_bytes;
+}
+
+void nova_set_memory_counts(int64_t peak, int64_t live)
+{
+    peak_bytes = peak;
+    live_bytes = live;
+}
 
 static void print_peak(void)
 {
@@ -86,13 +99,12 @@ static void print_peak(void)
 }
 
 static void count_bytes(int64_t change)
-{
-    static int started;
-    if (!started)
+{  
+    static int started;  // once, whichever rank's thread comes first
+    if (!__atomic_exchange_n(&started, 1, __ATOMIC_SEQ_CST))
     {
-        started = 1;
         if (getenv("NOVA_MEMORY")) atexit(print_peak);
-    }
+    } 
     live_bytes += change;
     if (live_bytes > peak_bytes) peak_bytes = live_bytes;
 }
@@ -109,8 +121,8 @@ typedef struct
     int32_t lowest;     // the budget with the lowest limit, of this one and those under it
 } Budget;
 
-static Budget* budgets;
-static int32_t budget_count, budget_room;
+static _Thread_local Budget* budgets;  // each rank's own, as its memory is
+static _Thread_local int32_t budget_count, budget_room;
 
 static void push_budget(int64_t bytes, const char* name)
 {
@@ -372,6 +384,17 @@ void nova_accumulate_grad(int32_t line, NovaTensor* t, const NovaTensor* g)
         count_bytes(t->size * (int64_t)sizeof(double));
     }
     for (int64_t i = 0; i < t->size; i++) t->grad[i] += g->data[i];
+}
+
+// t's gradient, zeros first if backward has not reached it: a bucket sums every rank's (nova_ranks.c)
+double* nova_grad_of(NovaTensor* t)
+{
+    if (!t->grad)
+    {
+        t->grad = (double*)calloc(t->size ? (size_t)t->size : 1, sizeof(double));
+        count_bytes(t->size * (int64_t)sizeof(double));
+    }
+    return t->grad;
 }
 
 // tensor_grad(t): a copy of its gradient, zeros if backward has not reached it

@@ -21,6 +21,9 @@
 //                                               prints their run time too, and their estimated fidelity
 //   --fidelity-budget=0.9                       an error if a circuit's estimated fidelity on the machine is under
 //                                               that (a function's @fidelity(0.9) is checked always)
+//   --data-parallel=4                           run main as 4 ranks (threads), each training step's rows split across
+//                                               them and its gradients summed over them (docs/DISTRIBUTED.md, P2)
+//   --bucket=25MiB                              with it, how many bytes of gradients each sum over the ranks takes
 //   --run                                       compile in memory (LLVM's JIT) and run at once: no file written, no
 //                                               clang (the IDE's sandbox runs programs this way)
 //   --gpu                                       link with the GPU runtime (runtime/gpu: make there first), so the
@@ -96,6 +99,12 @@ static cl::opt<bool> gpu("gpu", cl::desc("Link with the GPU runtime (runtime/gpu
 static cl::opt<bool> memoryReport("memory-report", cl::desc("Print each function's tensors and its peak memory"));
 static cl::opt<std::string> memoryBudget("memory-budget", cl::desc("An error if the tensors can need more than this"),
                                           cl::value_desc("8GiB"));
+static cl::opt<int> dataParallel("data-parallel", cl::desc("Run main as this many ranks, splitting each training "
+                                                           "step's rows across them"),
+                                cl::init(1));
+static cl::opt<std::string> bucket("bucket", cl::desc("With --data-parallel, the bytes of gradients in each sum over "
+                                                      "the ranks"),
+                                    cl::value_desc("25MiB"), cl::init("25MiB"));
 
 // 8GiB, 512MiB, 100KiB or a number of bytes; nullopt if text is none of these
 static std::optional<int64_t> parseSize(llvm::StringRef text)
@@ -157,6 +166,22 @@ int main(int argc, char** argv)
             else llvm::errs() << "nova-compile: error: " << error << "\n";
             return 1;
         }
+    }
+
+    std::optional<int64_t> bucketBytes = parseSize(bucket);
+    if (!bucketBytes || *bucketBytes == 0 || dataParallel < 1)
+    {
+        llvm::errs() << "nova-compile: error: " << (dataParallel < 1 ? "--data-parallel takes a number of ranks, 1 or more"
+                                                                    : "--bucket takes a size such as 25MiB or 1KiB")
+                                                << "\n";
+            return 1;
+    }
+    // Data parallelism (docs/DISTRIBUTED.md, P2), first: every pass after sees one rank's share of each step
+    if (dataParallel > 1)
+    {
+        mlir::PassManager split(&context, mlir::ModuleOp::getOperationName());
+        split.addPass(nova::createDataParallelPass(dataParallel));
+        if (mlir::failed(split.run(*module))) return 1;
     }
 
     std::optional<int64_t> budget = parseSize(memoryBudget);
@@ -300,6 +325,16 @@ int main(int argc, char** argv)
         if (mlir::failed(memory.run(*copy))) return 1;
     }
 
+    // With ranks, the backward pass is written out first, so the gradients can be summed in buckets, each started
+    // where its gradients are final; the pipeline's own --nova-autodiff then finds nothing left to do
+    if (dataParallel > 1)
+    {
+        mlir::PassManager buckets(&context, mlir::ModuleOp::getOperationName());
+        buckets.addPass(nova::createAutodiffPass());
+        buckets.addPass(nova::createGradBucketsPass(*bucketBytes));
+        if (mlir::failed(buckets.run(*module))) return 1;
+    }
+
     // nova, arith, scf and func to the llvm dialect: the --nova-to-llvm pipeline, as nova-opt runs it. The pass
     // manager is anchored on the module, so the pipeline's passes run on this module, not on modules nested in it.
     mlir::PassManager pm(&context, mlir::ModuleOp::getOperationName());
@@ -375,6 +410,28 @@ int main(int argc, char** argv)
             mlir::Value bytes = entry.create<mlir::LLVM::ConstantOp>(loc, i64, entry.getI64IntegerAttr(tensors));
             entry.create<mlir::LLVM::CallOp>(loc, mlir::TypeRange{}, "nova_set_budget", mlir::ValueRange{bytes});
         }
+    }
+
+    // With ranks, main is the ranks' program, renamed, and a new main runs it as that many ranks (nova_spmd, in
+    // runtime/nova_ranks.c). After main's budget, which each rank has, as each GPU has its memory; before its file,
+    // which the new main tells the runtime once.
+    if (auto main = module->lookupSymbol<mlir::LLVM::LLVMFuncOp>("main"); main && main->hasAttr("nova.ranks"))
+    {
+        mlir::MLIRContext* ctx = &context;
+        mlir::Location loc = main.getLoc();
+        int64_t ranks = main->getAttrOfType<mlir::IntegerAttr>("nova.ranks").getInt();
+        main->removeAttr("nova.ranks");
+        main.setSymName("nova_rank_main");
+        auto ptr = mlir::LLVM::LLVMPointerType::get(ctx);
+        auto i32 = mlir::IntegerType::get(ctx, 32), i64 = mlir::IntegerType::get(ctx, 64);
+        mlir::OpBuilder top = mlir::OpBuilder::atBlockEnd(module->getBody());
+        top.create<mlir::LLVM::LLVMFuncOp>(loc, "nova_spmd", mlir::LLVM::LLVMFunctionType::get(i32, {i64, ptr}));
+        auto spmd = top.create<mlir::LLVM::LLVMFuncOp>(loc, "main", main.getFunctionType());
+        mlir::OpBuilder body = mlir::OpBuilder::atBlockBegin(spmd.addEntryBlock(top));
+        mlir::Value n = body.create<mlir::LLVM::ConstantOp>(loc, i64, body.getI64IntegerAttr(ranks));
+        mlir::Value program = body.create<mlir::LLVM::AddressOfOp>(loc, ptr, "nova_rank_main");
+        auto status = body.create<mlir::LLVM::CallOp>(loc, mlir::TypeRange{i32}, "nova_spmd", mlir::ValueRange{n, program});
+        body.create<mlir::LLVM::ReturnOp>(loc, status.getResult());
     }
 
     // A runtime error names the file, as the interpreter's does: main's first act is to tell the runtime which file
@@ -492,7 +549,7 @@ int main(int argc, char** argv)
 #ifdef NOVA_NATIVE
     for (const char* a : {NOVA_NATIVE, "-lpthread", "-ldl"}) args.push_back(a);  // NovaDB, behind the vdb_* calls
 #endif
-    for (const char* a : {"-lm", "-o"}) args.push_back(a);
+    for (const char* a : {"-lpthread", "-lm", "-o"}) args.push_back(a);  // threads: a program's ranks
     args.push_back(output);
     llvm::SmallVector<llvm::StringRef> argRefs(args.begin(), args.end());
     std::string message;

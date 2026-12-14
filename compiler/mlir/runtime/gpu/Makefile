@@ -34,8 +34,12 @@ nova_quantum_shared.o: $(RT)/nova_quantum.c
 	$(CC) -O2 -fPIC -DNOVA_QUANTUM_GPU -c $< -o $@
 nova_runtime.o: $(RT)/nova_runtime.c
 	$(CC) -O2 -fPIC -c $< -o $@
-libnova_runtime_gpu.a: statevector.o nova_quantum_gpu.o nova_quantum_shared.o nova_runtime.o
-	ar rcs $@ $^
+nova_ranks.o: $(RT)/nova_ranks.c dist/ring.h 
+		$(CC) -O2 -fPIC -I$(RT) -c $< -o $@
+ring.o: dist/ring.c dist/ring.h 
+		$(CC) -O2 -fPIC -c $< -o $@ 
+libnova_runtime_gpu.a: statevector.o nova_quantum_gpu.o nova_quantum_shared.o nova_runtime.o nova_ranks.o ring.o 
+		ar rcs $@ $^
 
 # The drop-in runtime: the same calls a compiled circuit makes, with the CPU runtime and with the GPU runtime; the two
 # must print the same

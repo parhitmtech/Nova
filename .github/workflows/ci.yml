@@ -185,7 +185,7 @@ jobs:
           wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key | sudo tee /etc/apt/trusted.gpg.d/apt.llvm.org.asc
           echo "deb https://apt.llvm.org/noble/ llvm-toolchain-noble-20 main" | sudo tee /etc/apt/sources.list.d/llvm-20.list
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends llvm-20-dev llvm-20-tools libmlir-20-dev mlir-20-tools clang-20 ninja-build
+          sudo apt-get install -y --no-install-recommends llvm-20-dev llvm-20-tools libmlir-20-dev mlir-20-tools clang-20 libclang-rt-20-dev ninja-build
           pipx install lit  # the runner's Python is externally managed (PEP 668), so not pip
       - name: Configure
         run: >-
@@ -194,6 +194,20 @@ jobs:
           -DLLVM_EXTERNAL_LIT="$(command -v lit)"  # pipx's bin dir differs by machine
       - name: Build nova-opt and run the dialect tests
         run: ninja -C build/mlir check-nova
+      # A program run as ranks (--data-parallel, docs/DISTRIBUTED.md P2) is threads that share gradients: compiled
+      # with the runtime under ThreadSanitizer, at 2 to 8 ranks and buckets down to one gradient each
+      - name: Data parallelism's ranks under ThreadSanitizer
+        run: |
+          R=compiler/mlir/runtime
+          for cfg in "2 25MiB" "4 256" "8 1"; do
+            set -- $cfg
+            build/mlir/bin/nova-compile compiler/mlir/test/Run/data-parallel.nova --data-parallel=$1 --bucket=$2 \
+              --emit=llvm-ir 2>/dev/null > /tmp/ranks.ll
+            clang-20 -g -O1 -fsanitize=thread -Wno-override-module /tmp/ranks.ll $R/nova_runtime.c $R/nova_ranks.c \
+              $R/nova_quantum.c $R/nova_vdb.c $R/gpu/dist/ring.c -lpthread -lm -o /tmp/ranks
+            for i in 1 2 3; do TSAN_OPTIONS=halt_on_error=1 /tmp/ranks > /dev/null; done
+            echo "$1 ranks, buckets of $2: no races"
+          done
       # Nova's @kernel functions given to Triton's own compiler, which takes their Triton IR to PTX without a GPU
       # (docs/KERNELS.md; test/Kernel/triton.nova)
       - name: Nova kernels through Triton's compiler

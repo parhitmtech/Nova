@@ -383,7 +383,7 @@ compiled code, where the compiler lowers them to runtime calls; \texttt{lm\_open
 \texttt{lm\_embed} work in the interpreter. An example program embeds passages, stores them in NovaDB, retrieves the
 closest ones to a question and answers from them (retrieval-augmented generation).
 
-\subsection{Collectives across GPUs}
+\subsection{Collectives and data parallelism}
 \label{sec:collectives}
 
 Distributed training needs collectives: all-reduce (every GPU ends with the sum of all GPUs' buffers),
@@ -396,6 +396,17 @@ result is exact. The transport is CUDA in one process that drives every GPU: a k
 neighbor's chunk directly over NVLink (peer access), in pieces of 4\,MB so that adding one piece overlaps receiving
 the next, with an event per piece and rank ordering each read after the write it needs. NCCL~\cite{nccl} is the
 reference, opened at run time.
+
+\paragraph{Data parallelism.} \texttt{nova-compile --data-parallel=N} runs a training program as $N$ ranks, each on
+$1/N$ of every step's rows, with the gradients summed over the ranks. Two passes decide everything. The first runs
+before autodiff: the micro-batching analysis (Section~\ref{sec:memory}) proves that the step's gradient is the sum
+of its rows' gradients, and rank $r$ then takes its slice of the data, scales a mean loss by its share, and after the
+backward sums its gradients over the ranks. Autodiff then differentiates the sharded step. The second pass runs after
+autodiff, where each weight's gradient is a series of accumulations and the last is where it is final: in that order
+the gradients are gathered into buckets (25\,MiB by default), and each bucket's sum starts where it fills, while the
+rest of the backward pass runs. This is the schedule PyTorch's DDP~\cite{ddp} finds with hooks at run time, read here
+off the IR, and the compiler reports each bucket. Compiled tensor code runs on the CPU, so the ranks are threads, each
+with a communication thread that sums buckets by the ring's schedule on host memory, one barrier per step.
 
 % ===============================================================================================================
 \section{Experimental Procedure}
@@ -646,7 +657,7 @@ PyTorch decoding step, \texttt{torch.compile}, one CUDA graph & 452.0 & 539.9 \\
 \end{tabular}
 \end{table}
 
-\subsection{Collectives}
+\subsection{Collectives and data parallelism}
 
 Table~\ref{tab:collectives} gives bus bandwidth (NCCL's measure: the data each link carried per second) on one SOL
 node with four A100-SXM4-80GB, every pair joined by four NVLinks. Every result, ours and NCCL's, equals the expected
@@ -675,6 +686,12 @@ all-gather & 1\,GB & 69.2 & 66.6 & 75.6 & 205.3 \\
 \bottomrule
 \end{tabular}
 \end{table}
+
+\paragraph{Data parallelism.} A two-layer network trained on 64 rows gives, at 2, 4 and 8 ranks and with every
+bucket size, the losses and weights of one rank on the whole batch to the last digit printed; each of 4 ranks needs
+32{,}136 bytes at its peak against 67{,}336, as it holds a quarter of the activations. Continuous integration runs the
+ranks under ThreadSanitizer, which found the one race of the first version: every rank set the program's file name
+at the start of its \texttt{main}.
 
 \subsection{NovaLM and NovaDB}
 
@@ -803,6 +820,10 @@ hierarchical navigable small world graphs. \emph{IEEE Transactions on Pattern An
 workstations. \emph{Journal of Parallel and Distributed Computing}, 69(2):117--124, 2009.
 
 \bibitem{nccl} NVIDIA. NCCL: the NVIDIA Collective Communications Library. \url{https://github.com/NVIDIA/nccl}.
+
+\bibitem{ddp} S.~Li, Y.~Zhao, R.~Varma, O.~Salpekar, P.~Noordhuis, T.~Li, A.~Paszke, J.~Smith, B.~Vaughan,
+P.~Damania, and S.~Chintala. PyTorch Distributed: Experiences on accelerating data parallel training. \emph{Proc.\
+VLDB Endowment}, 13(12):3005--3018, 2020.
 
 \bibitem{smollm2} L.~B.~Allal et al. SmolLM2: When Smol goes big, data-centric training of a small language model.
 arXiv:2502.02737, 2025.
