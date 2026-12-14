@@ -185,7 +185,7 @@ jobs:
           wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key | sudo tee /etc/apt/trusted.gpg.d/apt.llvm.org.asc
           echo "deb https://apt.llvm.org/noble/ llvm-toolchain-noble-20 main" | sudo tee /etc/apt/sources.list.d/llvm-20.list
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends llvm-20-dev llvm-20-tools libmlir-20-dev mlir-20-tools clang-20 ninja-build
+          sudo apt-get install -y --no-install-recommends llvm-20-dev llvm-20-tools libmlir-20-dev mlir-20-tools clang-20 libclang-rt-20-dev ninja-build
           pipx install lit  # the runner's Python is externally managed (PEP 668), so not pip
       - name: Configure
         run: >-
