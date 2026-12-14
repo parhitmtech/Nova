@@ -643,7 +643,13 @@ flowchart TB
   ([KERNELS.md](docs/KERNELS.md)).
 
 **Now: distributed training and inference (P1–P5).** Collectives of our own, data parallelism in the language,
-memory budgets that choose ZeRO-style sharding, tensor parallelism as a compiler pass, then several nodes.
+memory budgets that choose ZeRO-style sharding, tensor parallelism as a compiler pass, then several nodes
+([DISTRIBUTED.md](docs/DISTRIBUTED.md)).
+
+- **P1 is done.** All-reduce, reduce-scatter and all-gather by a ring of our own, exact at every size. On two A100s
+  joined by NVLink it matches NCCL (68.5 against 73.9 GB/s for all-reduce at 1 GB, and faster from 1 to 4 MB). On
+  four it reaches 75 GB/s against NCCL's 221: one ring uses 4 of each GPU's 12 NVLinks, and NCCL runs several rings
+  over different links. That is the next step for the collectives.
 
 **Next.** A Triton backend for a simulated AI accelerator (E).
 

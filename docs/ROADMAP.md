@@ -294,8 +294,14 @@ first token 11x sooner with prefill, every request the CPU's tokens exactly. Lef
 (15% of the time) into the kernel that reads it, and FlashAttention for long prompts (prefill rows attend one by
 one).
 
-Next: **P1–P5**, distributed training and inference ([DISTRIBUTED.md](DISTRIBUTED.md), written when P1 starts). Then
-**E**.
+Now: **P1–P5**, distributed training and inference ([DISTRIBUTED.md](DISTRIBUTED.md)). Then **E**.
+
+**P1 is closed.** Collectives across the GPUs of one node by a ring of our own: the schedule in plain C, checked on
+the CPU in CI for 1 to 8 ranks, and a CUDA transport in which each GPU reads its neighbor's memory over NVLink, in
+pieces ordered by events. On SOL every result is exact, ours and NCCL's. On two A100s the ring matches NCCL (68.5
+against 73.9 GB/s for all-reduce at 1 GB); on four it reaches 75 GB/s against 221, since one ring uses 4 of each
+GPU's 12 NVLinks and NCCL runs several rings over different links. Left for later: several rings at once, and a
+protocol for small buffers. Next: **P2**, data parallelism in the language.
 
 **E. A Triton backend for a simulated accelerator.**
 - A small accelerator defined for the project: a scratchpad memory, a DMA engine between it and main memory, a
