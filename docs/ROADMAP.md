@@ -301,7 +301,15 @@ the CPU in CI for 1 to 8 ranks, and a CUDA transport in which each GPU reads its
 pieces ordered by events. On SOL every result is exact, ours and NCCL's. On two A100s the ring matches NCCL (68.5
 against 73.9 GB/s for all-reduce at 1 GB); on four it reaches 75 GB/s against 221, since one ring uses 4 of each
 GPU's 12 NVLinks and NCCL runs several rings over different links. Left for later: several rings at once, and a
-protocol for small buffers. Next: **P2**, data parallelism in the language.
+protocol for small buffers.
+
+**P2 is closed.** Data parallelism in the language: `--data-parallel=N` runs a program as N ranks. A pass before
+autodiff splits each training step's rows across them, using micro-batching's proof that the step's gradient is the
+sum of its rows'; a pass after autodiff groups the gradients into buckets and starts each bucket's sum where its last
+gradient is final, while the backward pass goes on. The ranks are threads (compiled tensor code runs on the CPU),
+summing on P1's ring schedule. Two, four and eight ranks give one rank's weights to the last digit printed, each rank
+needing half the memory, and CI runs the ranks under ThreadSanitizer. Next: **P3**, memory budgets that choose
+ZeRO-style sharding.
 
 **E. A Triton backend for a simulated accelerator.**
 - A small accelerator defined for the project: a scratchpad memory, a DMA engine between it and main memory, a
