@@ -1320,7 +1320,235 @@ namespace
             return true;
         }
     };
+
+    // Data parallelism (docs/DISTRIBUTED.md, P2). The program runs as N ranks, every one the whole of main, and each
+    // training step that micro-batching could split (splittable, above) is split across them instead: rank r takes
+    // rows r * k to (r + 1) * k of the step's data, k = rows / N, and runs the step's ops and backward on them. Its
+    // gradients are then its rows' share, so their sum over the ranks is the whole batch's gradient: after the 
+    // backward, nova.sync_grads sums each weight's gradient over the ranks, and every rank takes the same step. A 
+    // loss that is a mean is scaled by k / rows first, as a micro-batch's is, and a loss used after backward is
+    // summed over the ranks too (nova.all_reduce). Only rank 0 prints.
+    //
+    // The ranks must meet at every collective, in the same order: they do, since each runs the same program on the 
+    // same numbers, but for its rows, until the loss and gradients are summed.
+    struct DataParallel : PassWrapper<DataParallel, OperationPass<ModuleOp>>
+    {
+        MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(DataParallel)
+
+        DataParallel() = default;
+        DataParallel(const DataParallel& other) : PassWrapper(other) {}
+        explicit DataParallel(int64_t n) { ranks = n; }
+
+        StringRef getArgument() const override { return "nova-data-parallel"; }
+        StringRef getDescription() const override
+        {
+            return "Split each training step's rows across ranks, summing the gradients over them";
+        }
+        void getDependentDialects(DialectRegistry& registry) const override
+        {
+            registry.insert<arith::ArithDialect, scf::SCFDialect>();
+        }
+
+        void runOnOperation() override
+        {
+            ModuleOp module = getOperation();
+            auto main = module.lookupSymbol<func::FuncOp>("main");
+            if (!main || main.isExternal() || ranks < 2) return;
+
+            SmallVector<nova::BackwardOp> backwards;
+            main.walk([&](nova::BackwardOp b) { backwards.push_back(b); });
+            if (backwards.empty())
+            {
+                main.emitError() << "data parallelism splits training steps across ranks, and main has no backward";
+                return signalPassFailure();
+            }
+            nova::Symbols symbols(main);
+            Shapes shapes(main, {}, &symbols, nullptr);
+            SmallVector<Step> steps;
+            for (nova::BackwardOp b : backwards)
+            {
+                std::optional<Step> s = splittable(b, shapes);
+                if (!s)
+                {
+                    b.emitError() << "this training step cannot be split across ranks: its loss must add up, or "
+                                     "average, rows that stay apart from its data to the loss";
+                    return signalPassFailure();
+                }
+                if (s->rows % ranks != 0)
+                {
+                    b.emitError() << "the batch's " << s->rows << " rows do not split evenly over " << int64_t(ranks)
+                                  << " ranks";
+                    return signalPassFailure();
+                }
+                steps.push_back(*s);
+            }
+            for (const Step& s : steps) shard(s);
+
+            // Only rank 0 prints
+            SmallVector<Operation*> prints;
+            module.walk([&](Operation* op) {
+                if (isa<nova::PrintOp, nova::PrintTextOp, nova::NewlineOp>(op)) prints.push_back(op);
+            });
+            for (Operation* print : prints)
+            {
+                OpBuilder b(print);
+                Location loc = print->getLoc();
+                Value zero = b.create<arith::ConstantIndexOp>(loc, 0);
+                Value first = b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::eq, b.create<nova::RankOp>(loc), zero);
+                auto only = b.create<scf::IfOp>(loc, first, /*withElseRegion=*/false);
+                print->moveBefore(only.thenBlock()->getTerminator());
+            }
+            main->setAttr("nova.ranks", OpBuilder(main).getI64IntegerAttr(ranks));
+        }
+
+        // The step on this rank's rows, then its gradients summed over the ranks
+        void shard(const Step& step)
+        {
+            nova::BackwardOp backward = step.backward;
+            Value loss = backward.getLoss();
+            Location loc = backward.getLoc();
+            Type type = loss.getType(), element = cast<nova::TensorType>(type).getElementType();
+            OpBuilder b(backward);
+            int64_t share = step.rows / ranks;
+            Value size = b.create<arith::ConstantIndexOp>(loc, share);
+            Value from = b.create<arith::MulIOp>(loc, b.create<nova::RankOp>(loc), size);
+            Value to = b.create<arith::AddIOp>(loc, from, size);
+
+            IRMapping map;
+            for (Value d : step.data) map.map(d, b.create<nova::SliceRowsOp>(loc, type, d, from, to).getResult());
+            for (Operation* op : step.ops) b.clone(*op, map);
+            Value part = map.lookup(loss);
+            if (step.mean)  // the  mean of all the rows is the sum of each rank's mean times its share of the rows
+            {
+                Value scale = b.create<arith::ConstantOp>(loc, b.getFloatAttr(element, double(share) / double(step.rows)));
+                part = b.create<nova::ScaleOp>(loc, type, part, scale);
+            }
+            b.create<nova::BackwardOp>(loc, part);
+
+            // The weights: the tensors the step reads that requires_grad marks
+            llvm::SetVector<Value> weights;
+            for (Operation* op : step.ops)
+            {
+                for (Value v : op->getOperands())
+                {
+                    if (!isTensor(v) || step.data.contains(v)) continue;
+                    Operation* def = v.getDefiningOp();
+                    if (def && llvm::is_contained(step.ops, def)) continue;
+                    if (llvm::any_of(v.getUsers(), [](Operation* u) { return isa<nova::RequiresGradOp>(u); }))
+                    {
+                        weights.insert(v);
+                    }
+                }
+            }
+            b.create<nova::SyncGradsOp>(loc, weights.getArrayRef());
+            if (llvm::any_of(loss.getUsers(), [&](Operation* u) { return u != backward.getOperation(); }))
+            {
+                b.create<nova::AllReduceOp>(loc, part);
+                loss.replaceUsesWithIf(part, [&](OpOperand& use) { return use.getOwner() != backward; });
+            }
+            backward.erase();
+            for (Operation* op : llvm::reverse(step.ops)) op->erase();
+        }
+
+        Option<int64_t> ranks{*this, "ranks", llvm::cl::desc("How many ranks the program runs as"), llvm::cl::init(1)};
+    };
+
+    // Gradient buckets (docs/DISTRIBUTED.md, P2), after --nova-autodiff, where each weight's gradient is a series of
+    // nova.accumulate_grad and the last one is where it is final. Each nova.sync_grads becomes buckets: in the order
+    // the gradients become final, they are gathered until a bucket holds `bytes`, and its sum over the ranks starts
+    // there (nova.grads_all_reduce) while the rest of the backward pass runs; where nova.sync_grads was, the program
+    // waits for all of them (nova.grads_wait). The last layer's gradients are final first, so its bucket goes first:
+    // this is PyTorch DDP's schedule, which DDP finds by hooks as the program runs, read here off the IR.
+    struct GradBuckets : PassWrapper<GradBuckets, OperationPass<ModuleOp>>
+    {
+        MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(GradBuckets)
+
+        GradBuckets() = default;
+        GradBuckets(const GradBuckets& other) : PassWrapper(other) {}
+        explicit GradBuckets(int64_t size) { bytes = size; }
+
+        StringRef getArgument() const override { return "nova-grad-buckets"; }
+        StringRef getDescription() const override
+        {
+            return "Sum gradients over the ranks in buckets, each started where its gradients are final";
+        }
+
+        void runOnOperation() override
+        {
+            SmallVector<nova::SyncGradsOp> syncs;
+            getOperation().walk([&](nova::SyncGradsOp s) { syncs.push_back(s); });
+            llvm::DenseMap<Operation*, std::unique_ptr<Shapes>> shapes;  // each function's, as needed
+            for (nova::SyncGradsOp sync : syncs)
+            {
+                auto f = sync->getParentOfType<func::FuncOp>();
+                std::unique_ptr<Shapes>& s = shapes[f];
+                if (!s)
+                {
+                    symbols.push_back(std::make_unique<nova::Symbols>(f));
+                    s = std::make_unique<Shapes>(f, ArrayRef<Argument>(), symbols.back().get(), nullptr);
+                }
+                bucket(sync, *s);
+            }
+        }
+
+        void bucket(nova::SyncGradsOp sync, const Shapes& shapes)
+        {
+            // Each weight's last nova.accumulate_grad before sync, back to the sync before it
+            llvm::DenseMap<Value, Operation*> last;
+            for (Operation* op = sync->getPrevNode(); op && !isa<nova::GradsWaitOp>(op); op = op->getPrevNode())
+            {
+                auto add = dyn_cast<nova::AccumulateGradOp>(op);
+                if (add && llvm::is_contained(sync.getTensors(), add.getTensor())) last.try_emplace(add.getTensor(), op);
+            }
+            SmallVector<std::pair<Operation*, Value>> final;
+            for (Value w : sync.getTensors())
+            {
+                if (auto it = last.find(w); it != last.end()) final.push_back({it->second, w});
+            }
+            llvm::sort(final, [](auto& a, auto& b) { return a.first->isBeforeInBlock(b.first); });
+
+            SmallVector<Value> held;
+            int64_t filled = 0, count = 0;
+            auto start = [&](OpBuilder& b, Location loc, bool early) {
+                b.create<nova::GradsAllReduceOp>(loc, held, b.getI64IntegerAttr(count));
+                emitRemark(loc) << "gradient bucket " << count << ": " << held.size()
+                                << (held.size() == 1 ? " tensor, " : " tensors, ") << amount(filled)
+                                << ", summed over the ranks "
+                                << (early ? "from here, while the backward pass goes on" : "after the backward pass");
+                held.clear();
+                filled = 0;
+                count++;
+            };
+            for (auto [at, w] : final)
+            {
+                held.push_back(w);
+                std::optional<SizeExpr> size = shapes.bytes(w);
+                std::optional<int64_t> known = size ? size->value() : std::nullopt;
+                filled += known.value_or(bytes);  // a size not known closes its bucket
+                if (filled < bytes || at == final.back().first) continue;
+                OpBuilder b(at->getContext());
+                b.setInsertionPointAfter(at);
+                start(b, at->getLoc(), true);
+            }
+            // What is left, and the weights the backward pass never reached (their gradients are zeros, still summed)
+            for (Value w : sync.getTensors())
+            {
+                if (!last.count(w)) held.push_back(w);
+            }
+            OpBuilder b(sync);
+            if (!held.empty()) start(b, sync.getLoc(), false);
+            b.create<nova::GradsWaitOp>(sync.getLoc(), sync.getTensors());
+            sync.erase();
+        }
+
+        Option<int64_t> bytes{*this, "bytes", llvm::cl::desc("A bucket's size: its sum starts once it holds this"),
+                              llvm::cl::init(int64_t(25) << 20)};
+        std::vector<std::unique_ptr<nova::Symbols>> symbols;
+    };
 }
+
+std::unique_ptr<Pass> nova::createDataParallelPass(int64_t ranks) { return std::make_unique<DataParallel>(ranks); }
+std::unique_ptr<Pass> nova::createGradBucketsPass(int64_t bytes) { return std::make_unique<GradBuckets>(bytes); }
 
 std::unique_ptr<Pass> nova::createMemoryReportPass() { return std::make_unique<MemoryReport>(); }
 
@@ -1345,6 +1573,8 @@ void nova::registerAnalysisPasses()
 {
     PassRegistration<Recompute>();  // on its own, after --nova-free-tensors: --nova-recompute=budget=320000
     PassRegistration<MicroBatch>();  // on its own, before the others: --nova-micro-batch=budget=320000
+    PassRegistration<DataParallel>();  // before --nova-autodiff: --nova-data-parallel=ranks=4
+    PassRegistration<GradBuckets>();  // after it: --nova-grad-buckets=bytes=1024
     PassPipelineRegistration<>("nova-memory-report", "Print each function's tensors, their sizes and its peak memory",
                                [](OpPassManager& pm) {
                                 prepareForMemoryPasses(pm);

@@ -257,6 +257,34 @@ struct CallLowering : mlir::OpConversionPattern<Op>
     }
 };
 
+// A bucket of gradients summed over the ranks (docs/DISTRIBUTED.md, P2): nova.grads_all_reduce %a, %b is
+// func.call @nova_bucket_add(a), func.call @nova_bucket_add(b), then func.call @nova_bucket_start(), which hands the 
+// bucket to the rank's communication thread; nova.grads_wait is func.call @nova_grads_wait(). nova.sync_grads, which
+// --nova-grad-buckets writes out as those, is both at once: one bucket, waited for.
+template <typename Op>
+struct BucketLowering : mlir::OpConversionPattern<Op>
+{
+    BucketLowering(const mlir::TypeConverter& converter, mlir::MLIRContext* context, bool start, bool wait)
+        : mlir::OpConversionPattern<Op>(converter, context), start(start), wait(wait) {}
+    bool start, wait;
+
+    mlir::LogicalResult matchAndRewrite(Op op, typename Op::Adaptor adaptor,
+                                        mlir::ConversionPatternRewriter& rewriter) const override
+    {
+        if (start)
+        {
+            for (mlir::Value t : adaptor.getOperands())
+            {
+                call_runtime(rewriter, op, "nova_bucket_add", {}, mlir::ValueRange{t});
+            }
+            call_runtime(rewriter, op, "nova_bucket_start", {}, mlir::ValueRange{});
+        }
+        if (wait) call_runtime(rewriter, op, "nova_grads_wait", {}, mlir::ValueRange{});
+        rewriter.eraseOp(op);
+        return mlir::success();
+    }
+};
+
 // nova.vdb "fn" [texts] (args) is func.call @nova_vdb_fn(line, texts..., args...): each text a constant C string of
 // its own, a tensor a pointer to the runtime's NovaTensor (runtime/nova_vdb.c, NovaDB's C interface behind it)
 struct VdbLowering : mlir::OpConversionPattern<nova::VdbOp>
@@ -692,6 +720,11 @@ struct ConvertNovaToRuntime : mlir::PassWrapper<ConvertNovaToRuntime, mlir::Oper
         patterns.add<CallLowering<nova::MseLossGradOp>>(converter, context, "nova_mse_loss_grad", true);
         patterns.add<CallLowering<nova::ZeroGradOp>>(converter, context, "nova_zero_grad", false);
         patterns.add<CallLowering<nova::GradStepOp>>(converter, context, "nova_grad_step", false);
+        patterns.add<CallLowering<nova::RankOp>>(converter, context, "nova_rank", false);  // index is i64
+        patterns.add<CallLowering<nova::AllReduceOp>>(converter, context, "nova_all_reduce", true);
+        patterns.add<BucketLowering<nova::GradsAllReduceOp>>(converter, context, true, false);
+        patterns.add<BucketLowering<nova::GradsWaitOp>>(converter, context, false, true);
+        patterns.add<BucketLowering<nova::SyncGradsOp>>(converter, context, true, true);
         patterns.add<CountLowering<nova::RetainOp>>(converter, context, "nova_retain");
         patterns.add<CountLowering<nova::ReleaseOp>>(converter, context, "nova_release");
         patterns.add<FillLowering<nova::ZerosOp>>(converter, context, "nova_zeros");

@@ -47,6 +47,13 @@ std::unique_ptr<mlir::Pass> createRecomputePass(int64_t budget);
 // nova.backward, and the passes the others need run on copies of its own.
 std::unique_ptr<mlir::Pass> createMicroBatchPass(int64_t budget);
 
+// Data parallelism (docs/DISTRIBUTED.md, P2): each training step's rows split across ranks, before --nova-autodiff,
+// with a nova.sync_grads after each backward and only rank 0 printing; main gets nova.ranks, which nova-compile reads
+std::unique_ptr<mlir::Pass> createDataParallelPass(int64_t ranks);
+
+// After --nova-autodiff: each nova.sync_grads as buckets of about bytes, each started where its gradients are final
+std::unique_ptr<mlir::Pass> createGradBucketsPass(int64_t bytes);
+
 // Adds the passes the first four above need before them
 void prepareForMemoryPasses(mlir::OpPassManager& pm);
 
