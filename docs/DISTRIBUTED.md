@@ -32,9 +32,9 @@ All-reduce is a reduce-scatter followed by an all-gather. That is how the ring c
 ### The ring
 
 The GPUs form a ring, 0 → 1 → … → N−1 → 0, and the buffer is cut into N chunks. In reduce-scatter step s
-(s = 0 … N−2), GPU i sends chunk (i − s) mod N to GPU i+1, which adds it into its own copy of that chunk. After
-N−1 steps, GPU i holds the complete sum of chunk (i + 1) mod N. The all-gather then passes those complete chunks
-around the ring for another N−1 steps, each GPU copying instead of adding.
+(s = 0 … N−2), GPU i sends chunk (i − s − 1) mod N to GPU i+1, which adds it into its own copy of that chunk. After
+N−1 steps, GPU i holds the complete sum of chunk i. The all-gather then passes those complete chunks around the
+ring for another N−1 steps, GPU i sending chunk (i − s) mod N at step s, each GPU copying instead of adding.
 
 **Why a ring.** Each GPU sends and receives 2(N−1)/N of the buffer in total, whatever N is, and every link is busy
 at every step. So the time approaches 2 × bytes / link bandwidth as N grows, which is the lower bound for
@@ -78,10 +78,43 @@ the link's bandwidth. The schedule describes chunks; the transport chooses the p
 
 ### What P1 delivers
 
-- `compiler/mlir/runtime/gpu/dist/`: `ring.h` and `ring.c` (the schedule), `ring_check.c` (CPU check, run in CI),
-  `dist.cu` (the transport), `dist_bench.cu` (all-reduce, reduce-scatter and all-gather at sizes from 4 KB to
-  1 GB, against NCCL), and `run_dist_sol.sh` (a SOL job on one node with 2 to 4 A100s).
-- KERNELS.md and the paper get the bandwidth tables.
+- `compiler/mlir/runtime/gpu/dist/`: `ring.h` and `ring.c` (the schedule), `ring_check.c` (CPU check, run in CI
+  plain and under ASan and UBSan), `dist.cu` (the transport), `dist_bench.cu` (all-reduce, reduce-scatter and
+  all-gather at sizes from 4 KB to 1 GB, against NCCL), and `run_dist_sol.sh` (a SOL job on one node with 4 A100s).
+
+### Results on SOL
+
+The node (sg236) has four A100-SXM4-80GB, every pair joined by four NVLinks (`nvidia-smi topo -m` shows NV4), and
+InfiniBand ports up to 200 Gb/s (HDR), which P5 will use. Every result below is exact: each GPU's buffer is compared
+element by element with the expected sum, for our ring and for NCCL (from PyTorch's pip wheel). The figures are bus
+bandwidth in GB/s, the median of 20 runs (5 at 64 MB and above), with pieces of 4 MB.
+
+| Operation | Size | Ring, 2 GPUs | NCCL, 2 GPUs | Ring, 4 GPUs | NCCL, 4 GPUs |
+|---|---|---|---|---|---|
+| all-reduce | 64 KB | 2.1 | 2.8 | 1.1 | 2.6 |
+| all-reduce | 1 MB | 24.7 | 18.7 | 14.1 | 27.2 |
+| all-reduce | 16 MB | 65.0 | 57.8 | 69.1 | 127.5 |
+| all-reduce | 1 GB | 68.5 | 73.9 | 75.0 | 221.1 |
+| reduce-scatter | 1 MB | 22.6 | 11.8 | 13.3 | 15.8 |
+| reduce-scatter | 1 GB | 69.7 | 63.7 | 75.6 | 206.7 |
+| all-gather | 1 MB | 22.4 | 11.6 | 13.5 | 15.6 |
+| all-gather | 1 GB | 69.2 | 66.6 | 75.6 | 205.3 |
+
+**Two GPUs: level with NCCL.** The pair's four NVLinks carry at most 100 GB/s each way, and both reach about 70% of
+that at 1 GB. From 1 to 4 MB our ring is 1.2 to 1.9 times faster on all three operations; NCCL's all-reduce is
+3% to 8% faster at 256 MB and above.
+
+**Four GPUs: one ring uses a third of the links.** Our ring stays near 75 GB/s while NCCL reaches 221. Each GPU has
+12 NVLinks, four to each of the other three, but a ring sends only to its next neighbor, so it can use 4 of them: at
+most 100 GB/s, of which it reaches 75%. NCCL runs several rings at once (its channels), each over different links,
+and so uses most of the 12. Below 1 MB NCCL is faster too: its low-latency protocols beat our 2(N − 1) steps, each
+ordered by events. Both are what the next steps address: several rings over different links (the topology awareness
+of P5), and a protocol for small buffers if P2's gradient buckets turn out to need one.
+
+**A bug the reference caught.** The first run on SOL reported NCCL's all-reduce wrong at 256 KB to 4 MB. With two
+ranks the sum is the same in either order, so the check was at fault: the benchmark filled each buffer with
+`cudaMemcpy` from pageable host memory, which can return before the copy reaches the GPU, and both the ring and NCCL
+run on non-blocking streams that do not wait for it. The benchmark now synchronizes each GPU after filling it.
 
 ## P2–P5, in outline
 
