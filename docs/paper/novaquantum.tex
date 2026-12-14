@@ -383,6 +383,20 @@ compiled code, where the compiler lowers them to runtime calls; \texttt{lm\_open
 \texttt{lm\_embed} work in the interpreter. An example program embeds passages, stores them in NovaDB, retrieves the
 closest ones to a question and answers from them (retrieval-augmented generation).
 
+\subsection{Collectives across GPUs}
+\label{sec:collectives}
+
+Distributed training needs collectives: all-reduce (every GPU ends with the sum of all GPUs' buffers),
+reduce-scatter (GPU $i$ ends with chunk $i$ of the sum) and all-gather. We implement them as a ring~\cite{ringallreduce}:
+the buffer is cut into $N$ chunks, and at reduce-scatter step $s$ GPU $i$ sends chunk $(i - s - 1) \bmod N$ to GPU
+$i + 1$, which adds it into its own copy; after $N - 1$ steps GPU $i$ holds the full sum of chunk $i$, and an
+all-gather of $N - 1$ steps passes the finished chunks on. Each GPU moves $2(N - 1)/N$ of the buffer whatever $N$ is.
+The schedule is plain C, checked on the CPU in continuous integration for 1 to 8 ranks on integer data, so the
+result is exact. The transport is CUDA in one process that drives every GPU: a kernel on the receiving GPU reads its
+neighbor's chunk directly over NVLink (peer access), in pieces of 4\,MB so that adding one piece overlaps receiving
+the next, with an event per piece and rank ordering each read after the write it needs. NCCL~\cite{nccl} is the
+reference, opened at run time.
+
 % ===============================================================================================================
 \section{Experimental Procedure}
 \label{sec:method}
@@ -632,6 +646,36 @@ PyTorch decoding step, \texttt{torch.compile}, one CUDA graph & 452.0 & 539.9 \\
 \end{tabular}
 \end{table}
 
+\subsection{Collectives}
+
+Table~\ref{tab:collectives} gives bus bandwidth (NCCL's measure: the data each link carried per second) on one SOL
+node with four A100-SXM4-80GB, every pair joined by four NVLinks. Every result, ours and NCCL's, equals the expected
+sum element by element. On two GPUs the ring is level with NCCL: about 70\% of the pair's 100\,GB/s at 1\,GB, and
+faster from 1 to 4\,MB. On four GPUs it stays near 75\,GB/s while NCCL reaches 221: a ring sends only to its next
+neighbor, so it can use 4 of each GPU's 12 NVLinks, whereas NCCL runs several rings over different links at once.
+Running several rings, and a protocol for small buffers, where NCCL is faster below 1\,MB on four GPUs, are the next
+steps. The first run reported NCCL wrong at mid sizes; the fault was our check, which filled buffers with a
+\texttt{cudaMemcpy} from pageable memory that can return before the copy lands, while both libraries run on
+non-blocking streams.
+
+\begin{table}[h]
+\centering
+\caption{Bus bandwidth (GB/s) of the ring and of NCCL on 2 and 4 A100s joined by NVLink. Every result is exact.}
+\label{tab:collectives}
+\small
+\begin{tabular}{llrrrr}
+\toprule
+Operation & Size & Ring, 2 & NCCL, 2 & Ring, 4 & NCCL, 4 \\
+\midrule
+all-reduce & 1\,MB & 24.7 & 18.7 & 14.1 & 27.2 \\
+all-reduce & 16\,MB & 65.0 & 57.8 & 69.1 & 127.5 \\
+all-reduce & 1\,GB & 68.5 & 73.9 & 75.0 & 221.1 \\
+reduce-scatter & 1\,GB & 69.7 & 63.7 & 75.6 & 206.7 \\
+all-gather & 1\,GB & 69.2 & 66.6 & 75.6 & 205.3 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
 \subsection{NovaLM and NovaDB}
 
 NovaLM's logits match \texttt{transformers} to $2.2 \times 10^{-5}$ on SmolLM2-135M. Its paged KV cache gives the
@@ -754,6 +798,11 @@ Operating Systems Principles (SOSP)}, 2023.
 \bibitem{hnsw} Y.~A.~Malkov and D.~A.~Yashunin. Efficient and robust approximate nearest neighbor search using
 hierarchical navigable small world graphs. \emph{IEEE Transactions on Pattern Analysis and Machine Intelligence},
 42(4):824--836, 2020.
+
+\bibitem{ringallreduce} P.~Patarasuk and X.~Yuan. Bandwidth optimal all-reduce algorithms for clusters of
+workstations. \emph{Journal of Parallel and Distributed Computing}, 69(2):117--124, 2009.
+
+\bibitem{nccl} NVIDIA. NCCL: the NVIDIA Collective Communications Library. \url{https://github.com/NVIDIA/nccl}.
 
 \bibitem{smollm2} L.~B.~Allal et al. SmolLM2: When Smol goes big, data-centric training of a small language model.
 arXiv:2502.02737, 2025.
