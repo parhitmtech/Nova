@@ -345,11 +345,12 @@ namespace
             bool changed = false;
     };
 
-    // One reference held to a tensor
+    // One reference held to a tensor; or, of kind 1, a full gradient ZeRO's stage 2 holds until it is scattered
     struct Held 
     {
         Value tensor;
         SizeExpr bytes;
+        int kind = 0;
     };
 
     // One program point: the op there, and the references held
@@ -379,6 +380,12 @@ namespace
         public:
             Peak run(Shapes& shapes)
             {
+                // Under ZeRO (docs/DISTRIBUTED.md, P3), what main's ranks and stage shard
+                if (auto main = shapes.f->getParentOfType<ModuleOp>().lookupSymbol<func::FuncOp>("main"))
+                {
+                    if (auto n = main->getAttrOfType<IntegerAttr>("nova.ranks")) ranks = n.getInt();
+                    if (auto z = main->getAttrOfType<IntegerAttr>("nova.zero")) stage = z.getInt();
+                }
                 walk(shapes, shapes.f.getBody().front(), {});
                 return std::move(peak);
             }
@@ -390,11 +397,37 @@ namespace
                 else if (peak.unknown.empty()) peak.unknown = where(v.getLoc()) + ": a tensor whose size is unknown";
             }
 
-            void drop(std::vector<Held>& live, Value v)
+            void drop(std::vector<Held>& live, Value v, int kind = 0)
             {
-                auto it = llvm::find_if(live, [&](const Held& h) { return h.tensor == v; });
+                auto it = llvm::find_if(live, [&](const Held& h) { return h.tensor == v && h.kind == kind; });
                 if (it != live.end()) live.erase(it);
             }
+
+            // count tensors of v's size (kind 0), or one rank's share of each: the ring's longest, ceil(size / N)
+            void holdShares(Shapes& shapes, std::vector<Held>& live, Value v, int count, bool shared)
+            {
+                std::optional<SizeExpr> bytes = shapes.bytes(v);
+                if (!bytes)
+                {
+                    hold(shapes, live, v);  // says why
+                    return;
+                }
+                SizeExpr each = *bytes;
+                if (shared && ranks > 1)
+                {
+                    std::optional<int64_t> known = bytes->value();
+                    if (!known)
+                    {
+                        if (peak.unknown.empty()) peak.unknown = where(v.getLoc()) + ": a sharded tensor whose size is unknown";
+                        return;
+                    }
+                    int64_t elements = *known / 8;
+                    each = SizeExpr::constant((elements + ranks - 1) / ranks * 8);
+                }
+                for (int k = 0; k < count; k++) live.push_back({v, each});
+            }
+
+            int64_t ranks = 1, stage = 0;
 
             // Through block's ops in order, with live held before it
             void walk(Shapes& shapes, Block& block, std::vector<Held> live)
@@ -413,10 +446,33 @@ namespace
                     }
                     // A marked tensor's gradient, from the mark on: one more tensor of its size. It is freed with the 
                     // tensor, which this does not follow: a little more than the program needs, never less.
+                    // So are Adam's two moments, if the tensor is ever given to adam_step: from the mark on, too, since
+                    // a loop's next step has them from its first
+                    // Under ZeRO, stage 1 holds a rank's share of Adam's moments, and stage 2 a share of the gradient too
+                    // (its full gradient is held from the first nova.accumulate_grad to the sync, below)
                     if (auto mark = dyn_cast<nova::RequiresGradOp>(op))
                     {
-                        hold(shapes, live, mark.getTensor());
+                        Value w = mark.getTensor();
+                        holdShares(shapes, live, w, 1, stage >= 2);
+                        if (llvm::any_of(w.getUsers(), [](Operation* u) { return isa<nova::AdamStepOp>(u); }))
+                        {
+                            holdShares(shapes, live, w, 2, stage >= 1);
+                        }
                         continue;
+                    }
+                    if (auto add = dyn_cast<nova::AccumulateGradOp>(op); add && stage >= 2)
+                    {
+                        Value w = add.getTensor();
+                        bool held = llvm::any_of(live, [&](const Held& h) { return h.tensor == w && h.kind == 1; });
+                        if (!held)
+                        {
+                            if (std::optional<SizeExpr> bytes = shapes.bytes(w)) live.push_back({w, *bytes, 1});
+                            else hold(shapes, live, w);
+                        }
+                    }
+                    if (stage >= 2 && isa<nova::SyncGradsOp, nova::GradsWaitOp>(op))
+                    {
+                        for (Value w : op.getOperands()) drop(live, w, 1);
                     }
                     if (auto retain = dyn_cast<nova::RetainOp>(op))
                     {
@@ -1453,6 +1509,55 @@ namespace
         Option<int64_t> ranks{*this, "ranks", llvm::cl::desc("How many ranks the program runs as"), llvm::cl::init(1)};
     };
 
+    // ZeRO (docs/DISTRIBUTED.md, P3) shards what each weight's optimizer step needs: its sum's share, its state. So after
+    // the sync (or the wait it becomes), each weight must have one optimizer step, nothing may read the weights from
+    // the first of those steps to the last (on each rank a weight is new in its share only until they are gathered),
+    // and nothing may read a gradient (tensor_grad, zero_grad). The steps, first to last; or why not.
+    std::optional<std::pair<Operation*, Operation*>> optimizerSteps(Operation* sync, ValueRange weights, std::string& why)
+    {
+        for (Value w : weights)
+        {
+            for (Operation* u : w.getUsers())
+            {
+                if (isa<nova::GradOp, nova::ZeroGradOp>(u))
+                {
+                    why = "it reads a weight's gradient (tensor_grad or zero_grad), which each rank holds only a share of";
+                    return std::nullopt;
+                }
+            }
+        }
+        Operation* first = nullptr, *last = nullptr;
+        llvm::SmallPtrSet<Value, 8> stepped;
+        for (Operation* op = sync->getNextNode(); op && stepped.size() < weights.size(); op = op->getNextNode())
+        {
+            if (isa<nova::BackwardOp, nova::SyncGradsOp, nova::GradsWaitOp>(op)) break;
+            bool step = isa<nova::AdamStepOp, nova::GradStepOp>(op) && llvm::is_contained(weights, op->getOperand(0));
+            if (step)
+            {
+                if (!stepped.insert(op->getOperand(0)).second)
+                {
+                    why = "a weight takes two optimizer steps after one backward";
+                    return std::nullopt;
+                }
+                if (!first) first = op;
+                last = op;
+                continue;
+            }
+            bool reads = first && llvm::any_of(op->getOperands(), [&](Value v) { return llvm::is_contained(weights, v); });
+            if (reads)
+            {
+                why = "a weight is read between the optimizer's steps, when each rank has updated only its share of it";
+                return std::nullopt;
+            }
+        }
+        if (stepped.size() < weights.size())
+        {
+            why = "a weight takes no optimizer step (adam_step or grad_step) after its backward, in the same block";
+            return std::nullopt;
+        }
+        return std::make_pair(first, last);
+    }
+
     // Gradient buckets (docs/DISTRIBUTED.md, P2), after --nova-autodiff, where each weight's gradient is a series of
     // nova.accumulate_grad and the last one is where it is final. Each nova.sync_grads becomes buckets: in the order
     // the gradients become final, they are gathered until a bucket holds `bytes`, and its sum over the ranks starts
@@ -1537,14 +1642,157 @@ namespace
             }
             OpBuilder b(sync);
             if (!held.empty()) start(b, sync.getLoc(), false);
-            b.create<nova::GradsWaitOp>(sync.getLoc(), sync.getTensors());
+            auto wait = b.create<nova::GradsWaitOp>(sync.getLoc(), sync.getTensors());
             sync.erase();
+
+            // Under ZeRO, each rank's optimizer steps update its shares: the weights are gathered after the last one
+            auto main = wait->getParentOfType<ModuleOp>().lookupSymbol<func::FuncOp>("main");
+            auto zero = main ? main->getAttrOfType<IntegerAttr>("nova.zero") : IntegerAttr();
+            if (!zero || zero.getInt() < 1) return;
+            std::string why;
+            auto steps = optimizerSteps(wait, wait.getTensors(), why);
+            if (!steps)
+            {
+                wait.emitError() << "ZeRO cannot shard this training step: " << why;
+                return signalPassFailure();
+            }
+            OpBuilder after(steps->second->getContext());
+            after.setInsertionPointAfter(steps->second);
+            after.create<nova::ParamsAllGatherOp>(steps->second->getLoc(), wait.getTensors());
         }
 
         Option<int64_t> bytes{*this, "bytes", llvm::cl::desc("A bucket's size: its sum starts once it holds this"),
                               llvm::cl::init(int64_t(25) << 20)};
         std::vector<std::unique_ptr<nova::Symbols>> symbols;
     };
+}
+
+namespace 
+{
+    // ZeRO's stages, chosen by the budget (docs/DISTRIBUTED.md, P3). With ranks and a budget for each, a program over
+    // its budget is tried at stage 1 (each rank keeps a share of the optimizer's state: Adam's two moments) and then 2
+    // (a share of the gradients too), on copies whose peak the analysis reads, as micro-batching reads b's; the first 
+    // that fits is the program's stage (main's nova.zero, which --nova-grad-buckets and the runtime read). The 
+    // communication is the same as without it: a reduce-scatter and an all-gather in place of each all-reduce.
+    // --zero=N chooses a stage instead (stage, here).
+    struct Zero : PassWrapper<Zero, OperationPass<ModuleOp>>
+    {
+        MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(Zero)
+
+        Zero() = default;
+        Zero(const Zero& other) : PassWrapper(other) {}
+        Zero(int64_t bytes, int64_t chosen)
+        {
+            budget = bytes;
+            stage = chosen;
+        }
+
+        StringRef getArgument() const override { return "nova-zero"; }
+        StringRef getDescription() const override
+        {
+            return "Shard the optimizer's state and the gradients over the ranks (ZeRO) where the budget needs it";
+        }
+
+        void runOnOperation() override 
+        {
+            ModuleOp module = getOperation();
+            auto main = module.lookupSymbol<func::FuncOp>("main");
+            if (!main || !main->hasAttr("nova.ranks")) return;
+            int64_t ranks = main->getAttrOfType<IntegerAttr>("nova.ranks").getInt();
+            std::string why = shardable(main);
+            if (stage >= 0)  // chosen
+            {
+                if (stage > 0 && !why.empty())
+                {
+                    main.emitError() << "ZeRO cannot shard this program's training: " << why;
+                    return signalPassFailure();
+                }
+                if (stage > 2)
+                {
+                    main.emitError() << "ZeRO's stages here are 0, 1 and 2";
+                    return signalPassFailure();
+                }
+                if (stage > 0) main->setAttr("nova.zero", OpBuilder(main).getI64IntegerAttr(stage));
+                return;
+            }
+            if (budget < 0) return;
+            std::optional<int64_t> none = need(module, 0);
+            if (!none || *none <= budget) return;
+            Location loc = main.getLoc();
+            main.walk([&](nova::SyncGradsOp s) { loc = s.getLoc(); });
+            if (!why.empty())
+            {
+                emitRemark(loc) << "ZeRO cannot shard this training step over the ranks: " << why;
+                return;
+            }
+            for (int64_t s = 1; s <= 2; s++)
+            {
+                std::optional<int64_t> bytes = need(module, s);
+                if (!bytes || *bytes > budget) continue;
+                main->setAttr("nova.zero", OpBuilder(main).getI64IntegerAttr(s));
+                emitRemark(loc) << "each rank can need " << amount(*none) << ", over its budget of " << amount(budget)
+                                << ": ZeRO's stage " << s << " shards "
+                                << (s == 1 ? "the optimizer's state" : "the optimizer's state and the gradients")
+                                << " over the " << ranks << " ranks, so each can need " << amount(*bytes)
+                                << ", with the same communication (a reduce-scatter and an all-gather in place of "
+                                   "each all-reduce)";
+                return;
+            }
+            // None fits: stage 2 still saves the most at no cost in communication, and the passes after it
+            // (recomputation) go on from there
+            std::optional<int64_t> most = need(module, 2);
+            if (!most || *most >= *none) return;
+            main->setAttr("nova.zero", OpBuilder(main).getI64IntegerAttr(2));
+            emitRemark(loc) << "each rank can need " << amount(*none) << ", over its budget of " << amount(budget)
+                            << ": ZeRO's stage 2 shards the optimizer's state and the gradients over the " << ranks
+                            << " ranks, and each can still need " << amount(*most);
+        }
+
+        // What keeps the program's training from being sharded, or nothing
+        std::string shardable(func::FuncOp main)
+        {
+            std::string why;
+            main.walk([&](nova::SyncGradsOp sync) {
+                if (why.empty()) optimizerSteps(sync, sync.getTensors(), why);
+            });
+            return why;
+        }
+
+        // The most each rank can need at stage s, if it can be told
+        std::optional<int64_t> need(ModuleOp module, int64_t s)
+        {
+            OwningOpRef<ModuleOp> copy = module.clone();
+            auto main = copy->lookupSymbol<func::FuncOp>("main");
+            main->setAttr("nova.zero", OpBuilder(main).getI64IntegerAttr(s));
+            ScopedDiagnosticHandler quiet(&getContext(), [](Diagnostic&) { return success(); });
+            PassManager pm(&getContext(), ModuleOp::getOperationName());
+            nova::prepareForMemoryPasses(pm);
+            if (failed(pm.run(*copy))) return std::nullopt;
+            auto f = copy->lookupSymbol<func::FuncOp>("main");
+            nova::Symbols symbols(f);
+            Shapes shapes(f, {}, &symbols, nullptr);
+            Peak found = PeakFinder().run(shapes);
+            if (!found.unknown.empty()) return std::nullopt;
+            int64_t most = 0;
+            for (const Point& p : found.points)
+            { 
+                std::optional<int64_t> bytes = p.bytes.value();
+                if (!bytes) return std::nullopt;
+                most = std::max(most, *bytes);
+            }
+            return most;
+        }
+
+        Option<int64_t> budget{*this, "budget", llvm::cl::desc("The most bytes each rank's tensors may need"),
+                               llvm::cl::init(-1)};
+        Option<int64_t> stage{*this, "stage", llvm::cl::desc("A stage chosen: 0, 1 or 2 (-1: by the budget)"),
+                              llvm::cl::init(-1)};
+    };
+}
+
+std::unique_ptr<Pass> nova::createZeroPass(int64_t budget, int64_t stage)
+{
+    return std::make_unique<Zero>(budget, stage);
 }
 
 std::unique_ptr<Pass> nova::createDataParallelPass(int64_t ranks) { return std::make_unique<DataParallel>(ranks); }
@@ -1575,6 +1823,7 @@ void nova::registerAnalysisPasses()
     PassRegistration<MicroBatch>();  // on its own, before the others: --nova-micro-batch=budget=320000
     PassRegistration<DataParallel>();  // before --nova-autodiff: --nova-data-parallel=ranks=4
     PassRegistration<GradBuckets>();  // after it: --nova-grad-buckets=bytes=1024
+    PassRegistration<Zero>();         // between them: --nova-zero=budget=60000, or stage=2
     PassPipelineRegistration<>("nova-memory-report", "Print each function's tensors, their sizes and its peak memory",
                                [](OpPassManager& pm) {
                                 prepareForMemoryPasses(pm);

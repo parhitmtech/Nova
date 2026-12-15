@@ -308,8 +308,14 @@ autodiff splits each training step's rows across them, using micro-batching's pr
 sum of its rows'; a pass after autodiff groups the gradients into buckets and starts each bucket's sum where its last
 gradient is final, while the backward pass goes on. The ranks are threads (compiled tensor code runs on the CPU),
 summing on P1's ring schedule. Two, four and eight ranks give one rank's weights to the last digit printed, each rank
-needing half the memory, and CI runs the ranks under ThreadSanitizer. Next: **P3**, memory budgets that choose
-ZeRO-style sharding.
+needing half the memory, and CI runs the ranks under ThreadSanitizer.
+
+**P3 is closed.** Memory budgets that choose ZeRO-style sharding. Nova gets `adam_step` (Adam, the same compiled and
+interpreted), whose moments are the state stage 1 shards. With a budget for each rank, a pass reads the peak of the
+program at stages 0, 1 and 2 from the analysis the budgets use and takes the first that fits; the runtime
+reduce-scatters the gradients, steps each rank's shares and gathers the weights, with the same communication as an
+all-reduce. On 4 ranks every stage gives one rank's weights, and every measured peak is the predicted one (40,840,
+34,312 and 31,048 bytes per rank). Stage 3 (sharded weights) is left for later. Next: **P4**, tensor parallelism.
 
 **E. A Triton backend for a simulated accelerator.**
 - A small accelerator defined for the project: a scratchpad memory, a DMA engine between it and main memory, a

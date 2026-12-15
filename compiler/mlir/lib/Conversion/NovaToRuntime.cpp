@@ -264,9 +264,11 @@ struct CallLowering : mlir::OpConversionPattern<Op>
 template <typename Op>
 struct BucketLowering : mlir::OpConversionPattern<Op>
 {
-    BucketLowering(const mlir::TypeConverter& converter, mlir::MLIRContext* context, bool start, bool wait)
-        : mlir::OpConversionPattern<Op>(converter, context), start(start), wait(wait) {}
+    BucketLowering(const mlir::TypeConverter& converter, mlir::MLIRContext* context, bool start, bool wait,
+                   llvm::StringRef call = "nova_bucket_start")
+        : mlir::OpConversionPattern<Op>(converter, context), start(start), wait(wait), call(call) {}
     bool start, wait;
+    llvm::StringRef call;
 
     mlir::LogicalResult matchAndRewrite(Op op, typename Op::Adaptor adaptor,
                                         mlir::ConversionPatternRewriter& rewriter) const override
@@ -277,7 +279,7 @@ struct BucketLowering : mlir::OpConversionPattern<Op>
             {
                 call_runtime(rewriter, op, "nova_bucket_add", {}, mlir::ValueRange{t});
             }
-            call_runtime(rewriter, op, "nova_bucket_start", {}, mlir::ValueRange{});
+            call_runtime(rewriter, op, call, {}, mlir::ValueRange{});
         }
         if (wait) call_runtime(rewriter, op, "nova_grads_wait", {}, mlir::ValueRange{});
         rewriter.eraseOp(op);
@@ -720,11 +722,14 @@ struct ConvertNovaToRuntime : mlir::PassWrapper<ConvertNovaToRuntime, mlir::Oper
         patterns.add<CallLowering<nova::MseLossGradOp>>(converter, context, "nova_mse_loss_grad", true);
         patterns.add<CallLowering<nova::ZeroGradOp>>(converter, context, "nova_zero_grad", false);
         patterns.add<CallLowering<nova::GradStepOp>>(converter, context, "nova_grad_step", false);
+        patterns.add<CallLowering<nova::AdamStepOp>>(converter, context, "nova_adam_step", false);
         patterns.add<CallLowering<nova::RankOp>>(converter, context, "nova_rank", false);  // index is i64
         patterns.add<CallLowering<nova::AllReduceOp>>(converter, context, "nova_all_reduce", true);
         patterns.add<BucketLowering<nova::GradsAllReduceOp>>(converter, context, true, false);
         patterns.add<BucketLowering<nova::GradsWaitOp>>(converter, context, false, true);
         patterns.add<BucketLowering<nova::SyncGradsOp>>(converter, context, true, true);
+        // ZeRO's gather of the weights: a bucket of them, nova_params_gather (which waits)
+        patterns.add<BucketLowering<nova::ParamsAllGatherOp>>(converter, context, true, false, "nova_params_gather"); 
         patterns.add<CountLowering<nova::RetainOp>>(converter, context, "nova_retain");
         patterns.add<CountLowering<nova::ReleaseOp>>(converter, context, "nova_release");
         patterns.add<FillLowering<nova::ZerosOp>>(converter, context, "nova_zeros");

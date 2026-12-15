@@ -574,6 +574,11 @@ InstructionNode* exec_tensor_call(InstructionNode* pc)
                     res = grad_step(mem[a[0]], getScalar(1));
                     break;
                 }
+                case TEN_ADAM_STEP:
+                {
+                    res = adam_step(mem[a[0]], getScalar(1));
+                    break;
+                }
                 case TEN_RANK:
                 case TEN_DIM:
                 {

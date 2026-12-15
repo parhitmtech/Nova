@@ -77,20 +77,23 @@ void nova_check_divisor(int32_t line, int32_t divisor)
 // ─── Making tensors ─────────────────────────────────────────────────────────
 
 // The bytes of elements alive now, and the most there have been. With NOVA_MEMORY set, the program prints the peak as it
-// ends: the number --nova-memory-report predicts. Each thread has its own: a program run as ranks (nova_ranks.c) counts
-// each rank's tensors apart, as each GPU's memory would be.
-static _Thread_local int64_t live_bytes, peak_bytes;
+// ends: the number --nova-memory-report predicts. A program run as ranks (nova_ranks.c) counts each rank's tensors 
+// apart, as each GPU's memory would be: a rank's two threads share its pair of counts (nova_count_into), updated
+// atomically, since its communication thread frees gradients too (ZeRO's stage 2). Any other thread has its own.
 
-void nova_memory_counts(int64_t* peak, int64_t* live)
-{
-    *peak = peak_bytes;
-    *live = live_bytes;
-}
+static _Thread_local int64_t own_counts[2];  // live, then peak
+static _Thread_local int64_t* counts;        // a rank's, or null for own_counts
+
+static int64_t* current_counts(void) { return counts ? counts : own_counts; }
+#define live_bytes (__atomic_load_n(&current_counts()[0], __ATOMIC_SEQ_CST))
+#define peak_bytes (__atomic_load_n(&current_counts()[1], __ATOMIC_SEQ_CST))
+
+void nova_count_into(int64_t* pair) { counts = pair; }
 
 void nova_set_memory_counts(int64_t peak, int64_t live)
 {
-    peak_bytes = peak;
-    live_bytes = live;
+    current_counts()[0] = live;
+    current_counts()[1] = peak;
 }
 
 static void print_peak(void)
@@ -99,15 +102,22 @@ static void print_peak(void)
 }
 
 static void count_bytes(int64_t change)
-{  
+{
     static int started;  // once, whichever rank's thread comes first
     if (!__atomic_exchange_n(&started, 1, __ATOMIC_SEQ_CST))
     {
         if (getenv("NOVA_MEMORY")) atexit(print_peak);
-    } 
-    live_bytes += change;
-    if (live_bytes > peak_bytes) peak_bytes = live_bytes;
+    }
+    int64_t* c = current_counts();
+    int64_t live = __atomic_add_fetch(&c[0], change, __ATOMIC_SEQ_CST);
+    int64_t peak = __atomic_load_n(&c[1], __ATOMIC_SEQ_CST);
+    while (live > peak && !__atomic_compare_exchange_n(&c[1], &peak, live, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
+    {
+    }
 }
+
+// count_bytes for nova_ranks.c, whose communication thread frees a rank's gradients at ZeRO's stage 2
+void nova_count_bytes(int64_t change) { count_bytes(change); }
 
 // The budgets in force (docs/MEMORY_BUDGETS.md, M2), each a limit on live_bytes: the program's (nova-compile
 // --memory-budget, less the quantum state), and one for each call of a function with @memory that has not returned yet,
@@ -183,7 +193,9 @@ static NovaTensor* allocate(int32_t line, int32_t rank, const int64_t* shape)
     t->rank = rank;
     t->size = size;
     t->references = 1;
-    t->grad = NULL;
+    t->grad = t->moment1 = t->moment2 = t->grad_shard = NULL;
+    t->moments = t->steps = t->shard_lo = t->shard_hi = 0;
+    t->sharded = 0;
     for (int32_t k = 0; k < rank; k++) t->shape[k] = shape[k];
     int64_t stride = 1;
     for (int32_t k = rank - 1; k >= 0; k--)
@@ -208,9 +220,14 @@ void nova_retain(NovaTensor* t)
 void nova_release(NovaTensor* t)
 {
     if (!t || --t->references > 0) return;
-    count_bytes(-t->size * (int64_t)sizeof(double) * (t->grad ? 2 : 1));
+    int64_t elements = t->size * (1 + (t->grad ? 1 : 0)) + (t->moment1 ? 2 * t->moments : 0) +
+                    (t->grad_shard ? t->shard_hi - t->shard_lo : 0);
+    count_bytes(-elements * (int64_t)sizeof(double));
     free(t->data);
     free(t->grad);
+    free(t->moment1);
+    free(t->moment2);
+    free(t->grad_shard);
     free(t);
 }
 
@@ -410,12 +427,67 @@ void nova_zero_grad(NovaTensor* t)
     if (t->grad) memset(t->grad, 0, (size_t)t->size * sizeof(double));
 }
 
-// grad_step(t, lr): t -= lr * gradient, in place; then the gradient is zero
+// What an optimizer step updates: all of t, or under ZeRO this rank's share, and the gradient for it (null if none)
+static double* step_range(NovaTensor* t, int64_t* lo, int64_t* hi)
+{
+    *lo = 0;
+    *hi = t->size;
+    if (!t->sharded) return t->grad;
+    *lo = t->shard_lo;
+    *hi = t->shard_hi;
+    if (t->grad_shard) return t->grad_shard;
+    return t->grad ? t->grad + t->shard_lo : NULL;
+}
+
+// grad_step(t, lr): t -= lr * gradient, in place; then the gradient is zero. Sharded, this rank's share only: the
+// ranks' shares are gathered after (nova_params_gather).
 void nova_grad_step(NovaTensor* t, double lr)
 {
-    if (!t->grad) return;
+    int64_t lo, hi;
+    double* g = step_range(t, &lo, &hi);
+    if (!g) return;
+    if (t->sharded)
+    {
+        for (int64_t i = lo; i < hi; i++) t->data[i] -= lr * g[i - lo];
+        memset(g, 0, (size_t)(hi - lo) * sizeof(double));
+        if (t->grad) memset(t->grad, 0, (size_t)t->size * sizeof(double));
+        return;
+    }
     for (int64_t i = 0; i < t->size; i++) t->data[i] -= lr * t->grad[i];
     memset(t->grad, 0, (size_t)t->size * sizeof(double));
+}
+
+// adam_step(t, lr): an Adam step in place, then the gradient is zero; nothing without a gradient. The same operations
+// in the same order as the interpreter's adam_step (autograd.cc), so the two agree exactly. The moments are made at
+// the first step, counted with the tensors' bytes.
+//
+// Sharded by ZeRO, a rank updates its share only, with moments of its share's size (stage 1 and up): the ranks'
+// shares are gathered after (nova_params_gather). Each element's arithmetic is the same either way.
+
+void nova_adam_step(NovaTensor* t, double lr)
+{
+    int64_t lo, hi;
+    double* g = step_range(t, &lo, &hi);
+    if (!g) return;
+    int64_t n = hi - lo;
+    if (!t->moment1)
+    {
+        t->moment1 = (double*)calloc(n ? (size_t)n : 1, sizeof(double));
+        t->moment2 = (double*)calloc(n ? (size_t)n : 1, sizeof(double));
+        t->moments = n;
+        count_bytes(2 * n * (int64_t)sizeof(double));
+    }
+    const double b1 = 0.9, b2 = 0.999, eps = 1e-8;
+    t->steps++;
+    double c1 = 1.0 - pow(b1, (double)t->steps), c2 = 1.0 - pow(b2, (double)t->steps);
+    for (int64_t k = 0; k < n; k++)
+    {
+        t->moment1[k] = b1 * t->moment1[k] + (1.0 - b1) * g[k];
+        t->moment2[k] = b2 * t->moment2[k] + (1.0 - b2) * g[k] * g[k];
+        t->data[lo + k] -= lr * (t->moment1[k] / c1) / (sqrt(t->moment2[k] / c2) + eps);
+    }
+    memset(g, 0, (size_t)n * sizeof(double));
+    if (t->sharded && t->grad) memset(t->grad, 0, (size_t)t->size * sizeof(double)); 
 }
 
 // A tensor of ones of t's shape: the loss's own gradient

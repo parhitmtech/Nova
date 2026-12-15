@@ -110,6 +110,7 @@ enum TensorOp {
     TEN_TENSOR_GRAD,  // tensor_grad(t) -> handle
     TEN_ZERO_GRAD,  // zero_grad(t) -> void
     TEN_GRAD_STEP,  // grad_step(t, lr) -> void (updates t in place, clears its grad)
+    TEN_ADAM_STEP,  // adam_step(t, lr) -> void: an Adam step in place (its two moments kept per tensor), clears its grad
     TEN_LIVE_COUNT, // tensor_live_count() -> int: tensors not yet freed (for leak tests)
     TEN_RANK,  // tensor_rank(t) -> int: number of dimensions
     TEN_DIM,  // tensor_dim(t, i) -> int: size of dimension i (0 = outermost)

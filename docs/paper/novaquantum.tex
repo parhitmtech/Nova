@@ -408,6 +408,16 @@ rest of the backward pass runs. This is the schedule PyTorch's DDP~\cite{ddp} fi
 off the IR, and the compiler reports each bucket. Compiled tensor code runs on the CPU, so the ranks are threads, each
 with a communication thread that sums buckets by the ring's schedule on host memory, one barrier per step.
 
+\paragraph{Sharding chosen by the budget.} ZeRO~\cite{zero} observes that each rank's optimizer step needs only a
+share of the gradient's sum and of the optimizer's state: rank $r$ keeps $1/N$ of the state (stage 1) and of each
+gradient (stage 2), the gradients are reduce-scattered and the updated shares all-gathered, the same bytes as one
+all-reduce. Nova gains \texttt{adam\_step}, Adam with PyTorch's defaults, whose two moments are the state to shard;
+interpreter and runtime perform the same operations in the same order, so they agree exactly. With a memory budget for
+each rank, a pass compiles copies of the program at stages 1 and 2, reads each one's peak from the same analysis the
+budgets use (a stage-2 gradient counts whole from its first accumulation to the sync, a share after), and takes the
+first stage that fits, explaining the choice. It first checks that sharding is legal: no weight's gradient is read,
+and no weight is read between the optimizer's steps, when each rank has updated only its share.
+
 % ===============================================================================================================
 \section{Experimental Procedure}
 \label{sec:method}
@@ -693,6 +703,28 @@ bucket size, the losses and weights of one rank on the whole batch to the last d
 ranks under ThreadSanitizer, which found the one race of the first version: every rank set the program's file name
 at the start of its \texttt{main}.
 
+\paragraph{Sharding.} Table~\ref{tab:zero} gives each rank's peak for Adam training on 4 ranks. Every stage gives one
+rank's weights to the last digit, and every measured peak equals the predicted one; given a budget of 36\,000 or
+32\,000 bytes per rank, the compiler chooses stage 1 or 2, and below every stage it takes stage 2 and recomputation.
+
+\begin{table}[h]
+\centering
+\caption{Each rank's peak memory, predicted and measured, for Adam training of a small network on 4 ranks.}
+\label{tab:zero}
+\small
+\begin{tabular}{lr}
+\toprule
+Configuration & Peak per rank (bytes) \\
+\midrule
+one rank, whole batch & 76{,}040 \\
+4 ranks, data parallel & 40{,}840 \\
+4 ranks, ZeRO stage 1 (optimizer state sharded) & 34{,}312 \\
+4 ranks, ZeRO stage 2 (gradients too) & 31{,}048 \\
+4 ranks, stage 2 and recomputation & 28{,}872 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
 \subsection{NovaLM and NovaDB}
 
 NovaLM's logits match \texttt{transformers} to $2.2 \times 10^{-5}$ on SmolLM2-135M. Its paged KV cache gives the
@@ -824,6 +856,10 @@ workstations. \emph{Journal of Parallel and Distributed Computing}, 69(2):117--1
 \bibitem{ddp} S.~Li, Y.~Zhao, R.~Varma, O.~Salpekar, P.~Noordhuis, T.~Li, A.~Paszke, J.~Smith, B.~Vaughan,
 P.~Damania, and S.~Chintala. PyTorch Distributed: Experiences on accelerating data parallel training. \emph{Proc.\
 VLDB Endowment}, 13(12):3005--3018, 2020.
+
+\bibitem{zero} S.~Rajbhandari, J.~Rasley, O.~Ruwase, and Y.~He. ZeRO: Memory optimizations toward training trillion
+parameter models. In \emph{Proc.\ International Conference for High Performance Computing, Networking, Storage and
+Analysis (SC)}, 2020.
 
 \bibitem{smollm2} L.~B.~Allal et al. SmolLM2: When Smol goes big, data-centric training of a small language model.
 arXiv:2502.02737, 2025.

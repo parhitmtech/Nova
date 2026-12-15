@@ -17,6 +17,14 @@ typedef struct NovaTensor
     int64_t references;              // nova_release frees the tensor when this reaches 0
     double* data;
     double* grad;                    // its gradient, size elements, or null before backward first adds to it
+    double *moment1, *moment2;       // adam_step's moments, or null before its first step
+    int64_t moments;                 // their elements each: size, or the rank's share when sharded
+    int64_t steps;                   // adam_step's steps so far
+    // Sharded by ZeRO (docs/DISTRIBUTED.md, P3): this rank owns elements shard_lo to shard_hi - 1, of the gradient's
+    // sum and the optimizer's state. At stage 2 the gradient lives in grad_shard between steps, and grad is null.
+    int32_t sharded;
+    int64_t shard_lo, shard_hi;
+    double* grad_shard;
 } NovaTensor;
 
 // A runtime error at a Nova line: "prog.nova:4: runtime error[R0001]: ...", and the program stops

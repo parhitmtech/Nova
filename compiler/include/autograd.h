@@ -19,6 +19,7 @@
  *   tensor_grad(t)            -- return handle of gradient tensor
  *   zero_grad(t)              -- zero gradient of t
  *   grad_step(t, lr_dslot)    -- SGD step: t -= lr * t.grad (in-place new handle)
+ *   adam_step(t, lr_dslot)    -- Adam step, its moments kept with the gradient
  * ────────────────────────────────────────────────────────────────────────────
  */
  
@@ -49,6 +50,8 @@ struct GradTensor {
     bool requires_grad = false;
     int rows, cols = 0;
     std::vector<double> data;  // same shape as the forward tensor
+    std::vector<double> m, v;  // adam_step's moments, made at its first step
+    long long steps = 0;       // adam_step's steps so far
 
     void ensure(int r, int c)
     {
@@ -115,6 +118,10 @@ int tensor_grad(int handle);
 // SGD-style in-place step: tensor[handle] -= lr * grad[handle]
 // Returns a NEW tensor handle with updated weights.
 int grad_step(int handle, double lr);
+
+// An Adam step in place (PyTorch's defaults: betas 0.9 and 0.999, eps 1e-8, bias corrected), then the gradient is
+// zero. Nothing happens to a tensor with no gradient, as PyTorch skips a parameter whose grad is None.
+int adam_step(int handle, double lr);
 
 // Differentiable op wrappers 
 // Each returns a tensor handle and (when grad_mode) puhes a TapeEntry

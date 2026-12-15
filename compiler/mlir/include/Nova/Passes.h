@@ -54,6 +54,10 @@ std::unique_ptr<mlir::Pass> createDataParallelPass(int64_t ranks);
 // After --nova-autodiff: each nova.sync_grads as buckets of about bytes, each started where its gradients are final
 std::unique_ptr<mlir::Pass> createGradBucketsPass(int64_t bytes);
 
+// ZeRO (docs/DISTRIBUTED.md, P3), after --nova-data-parallel: the stage (0 to 2) at which each rank's tensors fit
+// budget bytes, or the stage given (stage >= 0), as main's nova.zero
+std::unique_ptr<mlir::Pass> createZeroPass(int64_t budget, int64_t stage);
+
 // Adds the passes the first four above need before them
 void prepareForMemoryPasses(mlir::OpPassManager& pm);
 

@@ -1626,11 +1626,12 @@ llvm::SmallVector<mlir::Value> Lowerer::builtin(uint32_t n, llvm::StringRef name
         return {};
     }
     if (name == "tensor_grad") return {builder.create<nova::GradOp>(loc(n), vals[0].getType(), vals[0])};
-    if (name == "grad_step")  // grad_step(w, lr) changes w in place and gives w back, as the interpreter's does
+    if (name == "grad_step" || name == "adam_step")  // each changes w in place and gives w back, as the interpreter's does
     {
         mlir::Type element = llvm::cast<nova::TensorType>(vals[0].getType()).getElementType();
         mlir::Value rate = convert(args[1], vals[1], element);
-        if (ok()) builder.create<nova::GradStepOp>(loc(n), vals[0], rate);
+        if (ok() && name == "grad_step") builder.create<nova::GradStepOp>(loc(n), vals[0], rate);
+        else if (ok()) builder.create<nova::AdamStepOp>(loc(n), vals[0], rate);
         return {vals[0]};
     }
     fail(n, "a call to '" + name.str() + "'");
