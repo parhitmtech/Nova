@@ -1,0 +1,72 @@
+# RUN: nova-compile %s -o %t.one && env NOVA_MEMORY=1 %t.one 2>&1 | FileCheck %s --check-prefixes=CHECK,ONE
+# RUN: nova-compile %s --data-parallel=4 -o %t.0 && env NOVA_MEMORY=1 %t.0 2>&1 | FileCheck %s --check-prefixes=CHECK,STAGE0
+# RUN: nova-compile %s --data-parallel=4 --zero=1 -o %t.1 && env NOVA_MEMORY=1 %t.1 2>&1 | FileCheck %s --check-prefixes=CHECK,STAGE1
+# RUN: nova-compile %s --data-parallel=4 --zero=2 -o %t.2 && env NOVA_MEMORY=1 %t.2 2>&1 | FileCheck %s --check-prefixes=CHECK,STAGE2
+# RUN: nova-compile %s --data-parallel=4 --memory-budget=36000 --run 2>&1 | FileCheck %s --check-prefixes=CHECK,BUDGET1
+# RUN: nova-compile %s --data-parallel=4 --memory-budget=32000 --run 2>&1 | FileCheck %s --check-prefixes=CHECK,BUDGET2
+# RUN: nova-compile %s --data-parallel=4 --memory-budget=30000 --run 2>&1 | FileCheck %s --check-prefixes=CHECK,BOTH
+# RUN: nova-compile %s --data-parallel=4 --memory-budget=36000 --memory-report -o %t.r 2>&1 | FileCheck %s --check-prefix=PREDICTED1
+#
+# ZeRO (docs/DISTRIBUTED.md, P3): adam.nova's training as 4 ranks, each keeping a quarter of Adam's two moments
+# (stage 1) and of the gradients too (stage 2). The losses and weights are one rank's to the last digit printed, and
+# each rank's peak is what the compiler predicts. Given each rank's budget, the compiler takes the first stage that
+# fits; where none does, stage 2, and recomputation after it.
+
+# STAGE0: nova-memory: peak 40840 bytes
+# STAGE1: nova-memory: peak 34312 bytes
+# STAGE2: nova-memory: peak 31048 bytes
+# ONE: nova-memory: peak 76040 bytes
+# BUDGET1: remark: each rank can need 40840 bytes (39.9 KiB), over its budget of 36000 bytes (35.2 KiB): ZeRO's stage 1 shards the optimizer's state over the 4 ranks, so each can need 34312 bytes (33.5 KiB), with the same communication (a reduce-scatter and an all-gather in place of each all-reduce)
+# BUDGET2: remark: each rank can need 40840 bytes (39.9 KiB), over its budget of 32000 bytes (31.2 KiB): ZeRO's stage 2 shards the optimizer's state and the gradients over the 4 ranks, so each can need 31048 bytes (30.3 KiB)
+# BOTH: remark: each rank can need 40840 bytes (39.9 KiB), over its budget of 30000 bytes (29.3 KiB): ZeRO's stage 2 shards the optimizer's state and the gradients over the 4 ranks, and each can still need 31048 bytes (30.3 KiB)
+# BOTH: remark: the tensor of line {{[0-9]+}}, 4096 bytes (4.0 KiB), is made again here
+# PREDICTED1: peak: 34312 bytes
+# CHECK: step 0 0.096084
+# CHECK-NEXT: step 1 0.091319
+# CHECK-NEXT: step 2 0.087259
+# CHECK-NEXT: step 3 0.083891
+# CHECK-NEXT: step 4 0.081234
+# CHECK-NEXT: -0.537810 -0.032324 0.285359
+# CHECK-NEXT: 0.321424 -0.292410
+
+ignite:
+    # 64 examples of 16 features, and a 16 -> 32 -> 1 network fitted to them
+    Tensor x = zeros(64, 16)
+    double a = 0.0
+    for (int i = 0; i < 64; i += 1):
+        for (int j = 0; j < 16; j += 1):
+            a = a + 0.37
+            if (a > 1.0):
+                a = a - 1.0
+            x[i, j] = a - 0.5
+    Tensor y = zeros(64, 1)
+    for (int k = 0; k < 64; k += 1):
+        a = a + 0.29
+        if (a > 1.0):
+            a = a - 1.0
+        y[k, 0] = a
+    Tensor w1 = zeros(16, 32)
+    for (int r = 0; r < 16; r += 1):
+        for (int c = 0; c < 32; c += 1):
+            a = a + 0.43
+            if (a > 1.0):
+                a = a - 1.0
+            w1[r, c] = a - 0.5
+    Tensor w2 = zeros(32, 1)
+    for (int q = 0; q < 32; q += 1):
+        a = a + 0.41
+        if (a > 1.0):
+            a = a - 1.0
+        w2[q, 0] = a - 0.5
+    requires_grad(w1)
+    requires_grad(w2)
+    for (int step = 0; step < 5; step += 1):
+        Tensor h = relu(x @ w1)
+        Tensor out = sigmoid(h @ w2)
+        Tensor loss = mse_loss(out, y)
+        backward(loss)
+        print("step", step, loss[0, 0])
+        adam_step(w1, 0.01)
+        adam_step(w2, 0.01)
+    print(w2[0, 0], w2[1, 0], w2[2, 0])
+    print(w1[0, 0], w1[3, 7])

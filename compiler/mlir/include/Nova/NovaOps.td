@@ -286,6 +286,8 @@ def Nova_GradStepOp : Nova_Op<"grad_step", [TypesMatchWith<"the rate is the tens
 //                                          --nova-grad-buckets writes it out as the two below
 //   nova.grads_all_reduce %w2 {bucket}     starts summing these gradients (a bucket), while the program goes on 
 //   nova.grads_wait %w1, %w2               waits until every bucket started is summed 
+//   nova.params_all_gather %w1, %w2        under ZeRO (P3), after the optimizer's steps on each rank's shares: every
+//                                          rank's shares of the weights to every rank
 // Every rank runs the same collectives in the same order, so they meet; only rank 0 prints.
 // ─────────────────────────────────────────────────────────────────────────────
 
@@ -319,6 +321,22 @@ def Nova_GradsWaitOp : Nova_Op<"grads_wait"> {
     let arguments = (ins Arg<Variadic<Nova_TensorType>, "", [MemRead, MemWrite]>:$tensors);
     let assemblyFormat = "$tensors attr-dict `:` qualified(type($tensors))";
 }
+
+def Nova_ParamsAllGatherOp : Nova_Op<"params_all_gather"> {
+    let summary = "the ranks' shares of the weights, gathered to every rank";
+    let arguments =  (ins Arg<Variadic<Nova_TensorType>, "", [MemRead, MemWrite]>:$tensors);
+    let assemblyFormat = "$tensors attr-dict `:` qualified(type($tensors))";
+}
+
+// nova.adam_step %w, %lr   (Nova's adam_step(w, lr): an Adam step in place, PyTorch's defaults, then the gradient is 
+// zero). Its two moments, each of w's size, are made at its first step and kept with w: the optimizer state ZeRO 
+// shards first (docs/DISTRIBUTED.md, P3).
+def Nova_AdamStepOp : Nova_Op<"adam_step", [TypesMatchWith<"the rate is the tensor's element type", "tensor", "rate",
+                              ElementType>]> {
+    let summary = "a step of Adam, in place";
+    let arguments = (ins Arg<Nova_TensorType, "", [MemWrite]>:$tensor, AnyType:$rate);
+    let assemblyFormat = "$tensor `,` $rate attr-dict `:` qualified(type($tensor))";
+} 
 
 // The two ops --nova-autodiff needs that Nova has no name for:
 //   %o = nova.ones_like %t      a new tensor of ones, of t's shape: the loss's own gradient, where backward starts

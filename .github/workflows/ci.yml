@@ -199,14 +199,15 @@ jobs:
       - name: Data parallelism's ranks under ThreadSanitizer
         run: |
           R=compiler/mlir/runtime
-          for cfg in "2 25MiB" "4 256" "8 1"; do
+          # ... and at ZeRO's stages (P3), where the communication threads also free gradients and gather weights
+          for cfg in "2 25MiB 0" "4 256 0" "8 1 0" "4 256 1" "8 1 2" "2 25MiB 2"; do
             set -- $cfg
-            build/mlir/bin/nova-compile compiler/mlir/test/Run/data-parallel.nova --data-parallel=$1 --bucket=$2 \
+            build/mlir/bin/nova-compile compiler/mlir/test/Run/zero.nova --data-parallel=$1 --bucket=$2 --zero=$3 \
               --emit=llvm-ir 2>/dev/null > /tmp/ranks.ll
             clang-20 -g -O1 -fsanitize=thread -Wno-override-module /tmp/ranks.ll $R/nova_runtime.c $R/nova_ranks.c \
               $R/nova_quantum.c $R/nova_vdb.c $R/gpu/dist/ring.c -lpthread -lm -o /tmp/ranks
             for i in 1 2 3; do TSAN_OPTIONS=halt_on_error=1 /tmp/ranks > /dev/null; done
-            echo "$1 ranks, buckets of $2: no races"
+            echo "$1 ranks, buckets of $2, ZeRO stage $3: no races"
           done
       # Nova's @kernel functions given to Triton's own compiler, which takes their Triton IR to PTX without a GPU
       # (docs/KERNELS.md; test/Kernel/triton.nova)

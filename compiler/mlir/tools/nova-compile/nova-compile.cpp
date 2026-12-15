@@ -24,6 +24,9 @@
 //   --data-parallel=4                           run main as 4 ranks (threads), each training step's rows split across
 //                                               them and its gradients summed over them (docs/DISTRIBUTED.md, P2)
 //   --bucket=25MiB                              with it, how many bytes of gradients each sum over the ranks takes
+//                                               With --memory-budget too, the budget is each rank's, and a program over
+//                                               it is sharded by ZeRO's stage 1 or 2 where that fits (P3)
+//   --zero=2                                    with it, shard at this ZeRO stage (0, 1 or 2) whatever the budget
 //   --run                                       compile in memory (LLVM's JIT) and run at once: no file written, no
 //                                               clang (the IDE's sandbox runs programs this way)
 //   --gpu                                       link with the GPU runtime (runtime/gpu: make there first), so the
@@ -105,7 +108,9 @@ static cl::opt<int> dataParallel("data-parallel", cl::desc("Run main as this man
 static cl::opt<std::string> bucket("bucket", cl::desc("With --data-parallel, the bytes of gradients in each sum over "
                                                       "the ranks"),
                                     cl::value_desc("25MiB"), cl::init("25MiB"));
-
+static cl::opt<int> zeroStage("zero", cl::desc("With --data-parallel, ZeRO's stage: 0, 1 (the optimizer's state "
+                              "sharded) or 2 (the gradients too); by the budget if not given"),
+                              cl::init(-1));
 // 8GiB, 512MiB, 100KiB or a number of bytes; nullopt if text is none of these
 static std::optional<int64_t> parseSize(llvm::StringRef text)
 {
@@ -189,6 +194,14 @@ int main(int argc, char** argv)
     {
         llvm::errs() << "nova-compile: error: --memory-budget takes a size such as 8GiB, 512MiB or 100KiB\n";
         return 1;
+    }
+
+    // ZeRO (P3): the stage given, or the first at which each rank fits its budget
+    if (dataParallel > 1 && (zeroStage >= 0 || budget))
+    {
+        mlir::PassManager zero(&context, mlir::ModuleOp::getOperationName());
+        zero.addPass(nova::createZeroPass(budget ? *budget : -1, zeroStage));
+        if (mlir::failed(zero.run(*module))) return 1;
     }
 
     // @kernel functions run on a GPU (docs/KERNELS.md): --emit=ttir writes them as Triton IR, for Triton's compiler;
@@ -420,7 +433,9 @@ int main(int argc, char** argv)
         mlir::MLIRContext* ctx = &context;
         mlir::Location loc = main.getLoc();
         int64_t ranks = main->getAttrOfType<mlir::IntegerAttr>("nova.ranks").getInt();
+        auto zero = main->getAttrOfType<mlir::IntegerAttr>("nova.zero");
         main->removeAttr("nova.ranks");
+        main->removeAttr("nova.zero");
         main.setSymName("nova_rank_main");
         auto ptr = mlir::LLVM::LLVMPointerType::get(ctx);
         auto i32 = mlir::IntegerType::get(ctx, 32), i64 = mlir::IntegerType::get(ctx, 64);
@@ -428,6 +443,13 @@ int main(int argc, char** argv)
         top.create<mlir::LLVM::LLVMFuncOp>(loc, "nova_spmd", mlir::LLVM::LLVMFunctionType::get(i32, {i64, ptr}));
         auto spmd = top.create<mlir::LLVM::LLVMFuncOp>(loc, "main", main.getFunctionType());
         mlir::OpBuilder body = mlir::OpBuilder::atBlockBegin(spmd.addEntryBlock(top));
+        if (zero)  // ZeRO's stage, which the runtime's buckets and optimizer steps follow
+        {
+            auto none = mlir::LLVM::LLVMVoidType::get(ctx);
+            top.create<mlir::LLVM::LLVMFuncOp>(loc, "nova_set_zero", mlir::LLVM::LLVMFunctionType::get(none, {i64}));
+            mlir::Value stage = body.create<mlir::LLVM::ConstantOp>(loc, i64, body.getI64IntegerAttr(zero.getInt()));
+            body.create<mlir::LLVM::CallOp>(loc, mlir::TypeRange{}, "nova_set_zero", mlir::ValueRange{stage});
+        }
         mlir::Value n = body.create<mlir::LLVM::ConstantOp>(loc, i64, body.getI64IntegerAttr(ranks));
         mlir::Value program = body.create<mlir::LLVM::AddressOfOp>(loc, ptr, "nova_rank_main");
         auto status = body.create<mlir::LLVM::CallOp>(loc, mlir::TypeRange{i32}, "nova_spmd", mlir::ValueRange{n, program});

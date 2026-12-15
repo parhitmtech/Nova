@@ -97,6 +97,32 @@ int grad_step(int handle, double lr)
     return handle;
 }
 
+// The compiled runtime's nova_adam_step does the same operations in the same order, so the two agree exactly
+int adam_step(int handle, double lr)
+{
+    if (handle >= (int)grad_heap.size()) return handle;
+    GradTensor& gt = grad_heap[handle];
+    if (gt.data.empty()) return handle;
+    Tensor& t = tensor_heap[handle];
+    vector<double>& g = gt.data;
+    if (gt.m.empty())
+    {
+        gt.m.assign(g.size(), 0.0);
+        gt.v.assign(g.size(), 0.0);
+    }
+    const double b1 = 0.9, b2 = 0.999, eps = 1e-8;
+    gt.steps++;
+    double c1 = 1.0 - pow(b1, (double)gt.steps), c2 = 1.0 - pow(b2, (double)gt.steps);
+    for (int i = 0; i < (int)t.data.size(); i++)
+    {
+        gt.m[i] = b1 * gt.m[i] + (1.0 - b1) * g[i];
+        gt.v[i] = b2 * gt.v[i] + (1.0 - b2) * g[i] * g[i];
+        t.data[i] -= lr * (gt.m[i] / c1) / (sqrt(gt.v[i] / c2) + eps);
+    }
+    fill(g.begin(), g.end(), 0.0);
+    return handle;
+}
+
 // Backward pass
 void backward(int loss_handle)
 {
