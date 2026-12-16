@@ -24,6 +24,7 @@
 #include "Nova/NovaOps.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/IR/BuiltinOps.h"
+#include "mlir/IR/Dominance.h"
 #include "mlir/IR/IRMapping.h"
 #include "mlir/IR/OwningOpRef.h"
 #include "mlir/Interfaces/LoopLikeInterface.h"
@@ -281,7 +282,7 @@ namespace
                     return dims;
                 }
                 if (isa<nova::ScaleOp, nova::AddScalarOp, nova::GradOp, nova::OnesLikeOp, nova::ReluOp, nova::SigmoidOp,
-                        nova::TanhOp>(op))
+                        nova::TanhOp, nova::GatherWeightOp>(op))
                 {
                     return shapes[op->getOperand(0)];  // the tensor's shape
                 }
@@ -453,6 +454,11 @@ namespace
                     if (auto mark = dyn_cast<nova::RequiresGradOp>(op))
                     {
                         Value w = mark.getTensor();
+                        if (stage >= 3)  // the weight itself: a share from here (nova.shard_weight), gathered for each use
+                        {
+                            drop(live, w);
+                            holdShares(shapes, live, w, 1, true);
+                        }
                         holdShares(shapes, live, w, 1, stage >= 2);
                         if (llvm::any_of(w.getUsers(), [](Operation* u) { return isa<nova::AdamStepOp>(u); }))
                         {
@@ -1649,6 +1655,7 @@ namespace
             auto main = wait->getParentOfType<ModuleOp>().lookupSymbol<func::FuncOp>("main");
             auto zero = main ? main->getAttrOfType<IntegerAttr>("nova.zero") : IntegerAttr();
             if (!zero || zero.getInt() < 1) return;
+            bool gather = zero.getInt() < 3;  // at stage 3 the weights stay sharded, gathered before each use instead
             std::string why;
             auto steps = optimizerSteps(wait, wait.getTensors(), why);
             if (!steps)
@@ -1656,6 +1663,7 @@ namespace
                 wait.emitError() << "ZeRO cannot shard this training step: " << why;
                 return signalPassFailure();
             }
+            if (!gather) return;
             OpBuilder after(steps->second->getContext());
             after.setInsertionPointAfter(steps->second);
             after.create<nova::ParamsAllGatherOp>(steps->second->getLoc(), wait.getTensors());
@@ -1669,11 +1677,76 @@ namespace
 
 namespace 
 {
+    // The ops that take a weight as ZeRO's runtime holds it (a share, at stage 3) rather than its elements
+    bool zeroAware(Operation* op)
+    {
+        return isa<nova::RequiresGradOp, nova::AccumulateGradOp, nova::AdamStepOp, nova::GradStepOp, nova::SyncGradsOp,
+                   nova::GradsAllReduceOp, nova::GradsWaitOp, nova::ParamsAllGatherOp, nova::ShardWeightOp,
+                   nova::GatherWeightOp, nova::RetainOp, nova::ReleaseOp>(op);
+    }
+
+    // ZeRO's stage 3 (docs/DISTRIBUTED.md, P3), after --nova-autodiff: each weight the ranks sum gradients for is
+    // sharded right after its mark (nova.shard_weight), and every other op that reads it, in the forward pass or in 
+    // the backward pass autodiff wrote, reads a gather of its own (nova.gather_weight) made just before it. The 
+    // reference counting after (--nova-free-tensors) frees each gather after its op, so a weight is whole only around
+    // its uses: gathered for the forward pass, freed, gathered again for the backward pass. That is ZeRO-3's schedule,
+    // from SSA and reference counting. The weight's own gradient, a^T g (nova.matmul_grad_rhs), reads only its shape,
+    // which a share keeps, so it gets no gather. It runs after autodiff, or the gradient would go to a gather and not
+    // the weight.
+    struct ShardWeights : PassWrapper<ShardWeights, OperationPass<ModuleOp>>
+    {
+        MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(ShardWeights)
+
+        StringRef getArgument() const override { return "nova-shard-weights"; }
+        StringRef getDescription() const override
+        {
+            return "ZeRO's stage 3: shard each weight after its mark and gather it before each use";
+        }
+
+        void runOnOperation() override
+        {
+            auto main = getOperation().lookupSymbol<func::FuncOp>("main");
+            auto zero = main ? main->getAttrOfType<IntegerAttr>("nova.zero") : IntegerAttr();
+            if (!zero || zero.getInt() < 3) return;
+            llvm::SetVector<Value> weights;
+            main.walk([&](Operation* op) {
+                if (isa<nova::SyncGradsOp, nova::GradsWaitOp>(op)) weights.insert(op->getOperands().begin(), op->getOperands().end());
+            });
+            DominanceInfo dominance(main);
+            for (Value w : weights)
+            {
+                Operation* mark = nullptr;
+                for (Operation* u : w.getUsers())
+                {
+                    if (isa<nova::RequiresGradOp>(u)) mark = u;
+                }
+                if (!mark) continue;
+                SmallVector<OpOperand*> uses;
+                for (OpOperand& use : w.getUses())
+                {
+                    Operation* u = use.getOwner();
+                    // The weight's own gradient (a^T g) reads only its shape, which a share keeps: no gather
+                    if (isa<nova::MatmulGradRhsOp>(u) && use.getOperandNumber() == 2) continue;
+                    if (!zeroAware(u) && dominance.properlyDominates(mark, u)) uses.push_back(&use);
+                }
+                OpBuilder b(mark->getContext());
+                b.setInsertionPointAfter(mark);
+                b.create<nova::ShardWeightOp>(mark->getLoc(), w);
+                for (OpOperand* use : uses)
+                {
+                    OpBuilder before(use->getOwner());
+                    use->set(before.create<nova::GatherWeightOp>(use->getOwner()->getLoc(), w.getType(), w));
+                }
+            }
+        }
+    };
+
     // ZeRO's stages, chosen by the budget (docs/DISTRIBUTED.md, P3). With ranks and a budget for each, a program over
-    // its budget is tried at stage 1 (each rank keeps a share of the optimizer's state: Adam's two moments) and then 2
-    // (a share of the gradients too), on copies whose peak the analysis reads, as micro-batching reads b's; the first 
-    // that fits is the program's stage (main's nova.zero, which --nova-grad-buckets and the runtime read). The 
-    // communication is the same as without it: a reduce-scatter and an all-gather in place of each all-reduce.
+    // its budget is tried at stage 1 (each rank keeps a share of the optimizer's state: Adam's two moments), then 2
+    // (a share of the gradients too), then 3 (a share of the weights too, each gathered before its use), on copies 
+    // whose peak the analysis reads, as micro-batching reads b's; the first that fits is the program's stage (main's 
+    // nova.zero, which --nova-grad-buckets and the runtime read). Stages 1 and 2 communicate as much as without them 
+    // (a reduce-scatter and an all-gather in place of each all-reduce); stage 3 half as much again.
     // --zero=N chooses a stage instead (stage, here).
     struct Zero : PassWrapper<Zero, OperationPass<ModuleOp>>
     {
@@ -1693,13 +1766,13 @@ namespace
             return "Shard the optimizer's state and the gradients over the ranks (ZeRO) where the budget needs it";
         }
 
-        void runOnOperation() override 
+        void runOnOperation() override
         {
             ModuleOp module = getOperation();
             auto main = module.lookupSymbol<func::FuncOp>("main");
             if (!main || !main->hasAttr("nova.ranks")) return;
             int64_t ranks = main->getAttrOfType<IntegerAttr>("nova.ranks").getInt();
-            std::string why = shardable(main);
+            std::string why = shardable(main), whyNot3 = why.empty() ? weightsWritten(main) : why;
             if (stage >= 0)  // chosen
             {
                 if (stage > 0 && !why.empty())
@@ -1707,9 +1780,14 @@ namespace
                     main.emitError() << "ZeRO cannot shard this program's training: " << why;
                     return signalPassFailure();
                 }
-                if (stage > 2)
+                if (stage > 3)
                 {
-                    main.emitError() << "ZeRO's stages here are 0, 1 and 2";
+                    main.emitError() << "ZeRO's stages are 0, 1, 2 and 3";
+                    return signalPassFailure();
+                }
+                if (stage == 3 && !whyNot3.empty())
+                {
+                    main.emitError() << "ZeRO's stage 3 cannot shard this program's weights: " << whyNot3;
                     return signalPassFailure();
                 }
                 if (stage > 0) main->setAttr("nova.zero", OpBuilder(main).getI64IntegerAttr(stage));
@@ -1725,27 +1803,62 @@ namespace
                 emitRemark(loc) << "ZeRO cannot shard this training step over the ranks: " << why;
                 return;
             }
-            for (int64_t s = 1; s <= 2; s++)
+            const char* what[] = {"", "the optimizer's state", "the optimizer's state and the gradients",
+                                  "the optimizer's state, the gradients and the weights"};
+            int64_t last = whyNot3.empty() ? 3 : 2;
+            for (int64_t s = 1; s <= last; s++)
             {
                 std::optional<int64_t> bytes = need(module, s);
                 if (!bytes || *bytes > budget) continue;
                 main->setAttr("nova.zero", OpBuilder(main).getI64IntegerAttr(s));
-                emitRemark(loc) << "each rank can need " << amount(*none) << ", over its budget of " << amount(budget)
-                                << ": ZeRO's stage " << s << " shards "
-                                << (s == 1 ? "the optimizer's state" : "the optimizer's state and the gradients")
-                                << " over the " << ranks << " ranks, so each can need " << amount(*bytes)
-                                << ", with the same communication (a reduce-scatter and an all-gather in place of "
-                                   "each all-reduce)";
+                InFlightDiagnostic remark = emitRemark(loc);
+                remark << "each rank can need " << amount(*none) << ", over its budget of " << amount(budget)
+                       << ": ZeRO's stage " << s << " shards " << what[s] << " over the " << ranks 
+                       << " ranks, so each can need " << amount(*bytes);
+                if (s < 3) remark << ", with the same communication (a reduce-scatter and an all-gather in place of "
+                                     "each all-reduce)";
+                else remark << "; each weight is gathered before each use, in the forward and the backward pass, "
+                               "half as much communication again";
                 return;
             }
-            // None fits: stage 2 still saves the most at no cost in communication, and the passes after it
-            // (recomputation) go on from there
-            std::optional<int64_t> most = need(module, 2);
-            if (!most || *most >= *none) return;
-            main->setAttr("nova.zero", OpBuilder(main).getI64IntegerAttr(2));
+            // None fits: the stage that needs least, and the passes after it (recomputation) go on from there
+            int64_t best = 0;
+            std::optional<int64_t> most = none;
+            for (int64_t s = 1; s <= last; s++)
+            {
+                std::optional<int64_t> bytes = need(module, s);
+                if (bytes && *bytes < *most) best = s, most = bytes;
+            }
+            if (best == 0) return;
+            main->setAttr("nova.zero", OpBuilder(main).getI64IntegerAttr(best));
             emitRemark(loc) << "each rank can need " << amount(*none) << ", over its budget of " << amount(budget)
-                            << ": ZeRO's stage 2 shards the optimizer's state and the gradients over the " << ranks
+                            << ": ZeRO's stage " << best << " shards " << what[best] << " over the " << ranks 
                             << " ranks, and each can still need " << amount(*most);
+        }
+
+        // What keeps stage 3 from sharding the weights, or nothing: a weight written after its mark by anything but 
+        // the optimizer (it would write a gathered copy, which is freed), or given to an op that cannot be told
+        std::string weightsWritten(func::FuncOp main)
+        {
+            std::string why;
+            DominanceInfo dominance(main);
+            main.walk([&](nova::RequiresGradOp mark) {
+                Value w = mark.getTensor();
+                for (Operation* u : w.getUsers())
+                {
+                    if (!why.empty()) return;
+                    if (zeroAware(u) || !dominance.properlyDominates(mark.getOperation(), u)) continue;
+                    auto effects = dyn_cast<MemoryEffectOpInterface>(u);
+                    SmallVector<MemoryEffects::EffectInstance> list;
+                    if (effects) effects.getEffectsOnValue(w, list);
+                    bool writes = !effects || llvm::any_of(list, [](MemoryEffects::EffectInstance& e) {
+                        return isa<MemoryEffects::Write, MemoryEffects::Free>(e.getEffect());
+                    });
+                    if (writes) why = "a weight is changed after requires_grad other than by the optimizer, or given "
+                                      "to a call or a loop, where a gathered copy would be changed instead";
+                }
+            });
+            return why;
         }
 
         // What keeps the program's training from being sharded, or nothing
@@ -1785,7 +1898,7 @@ namespace
 
         Option<int64_t> budget{*this, "budget", llvm::cl::desc("The most bytes each rank's tensors may need"),
                                llvm::cl::init(-1)};
-        Option<int64_t> stage{*this, "stage", llvm::cl::desc("A stage chosen: 0, 1 or 2 (-1: by the budget)"),
+        Option<int64_t> stage{*this, "stage", llvm::cl::desc("A stage chosen: 0 to 3 (-1: by the budget)"),
                               llvm::cl::init(-1)};
     };
 }
@@ -1794,6 +1907,8 @@ std::unique_ptr<Pass> nova::createZeroPass(int64_t budget, int64_t stage)
 {
     return std::make_unique<Zero>(budget, stage);
 }
+
+std::unique_ptr<Pass> nova::createShardWeightsPass() { return std::make_unique<ShardWeights>(); }
 
 std::unique_ptr<Pass> nova::createDataParallelPass(int64_t ranks) { return std::make_unique<DataParallel>(ranks); }
 std::unique_ptr<Pass> nova::createGradBucketsPass(int64_t bytes) { return std::make_unique<GradBuckets>(bytes); }
@@ -1812,6 +1927,7 @@ std::unique_ptr<Pass> nova::createMicroBatchPass(int64_t budget) { return std::m
 void nova::prepareForMemoryPasses(OpPassManager& pm)
 {
     pm.addPass(nova::createAutodiffPass());  // the backward pass, whose tensors count too
+    pm.addPass(nova::createShardWeightsPass());  // ZeRO's stage 3: each weight's gathers, which count too
     pm.addPass(createCanonicalizerPass());
     pm.addPass(createCSEPass());
     pm.addNestedPass<func::FuncOp>(nova::createFreeTensorsPass());
@@ -1824,6 +1940,7 @@ void nova::registerAnalysisPasses()
     PassRegistration<DataParallel>();  // before --nova-autodiff: --nova-data-parallel=ranks=4
     PassRegistration<GradBuckets>();  // after it: --nova-grad-buckets=bytes=1024
     PassRegistration<Zero>();         // between them: --nova-zero=budget=60000, or stage=2
+    PassRegistration<ShardWeights>();   // after autodiff, at stage 3: --nova-shard-weights
     PassPipelineRegistration<>("nova-memory-report", "Print each function's tensors, their sizes and its peak memory",
                                [](OpPassManager& pm) {
                                 prepareForMemoryPasses(pm);

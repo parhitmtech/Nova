@@ -200,7 +200,7 @@ jobs:
         run: |
           R=compiler/mlir/runtime
           # ... and at ZeRO's stages (P3), where the communication threads also free gradients and gather weights
-          for cfg in "2 25MiB 0" "4 256 0" "8 1 0" "4 256 1" "8 1 2" "2 25MiB 2"; do
+          for cfg in "2 25MiB 0" "4 256 0" "8 1 0" "4 256 1" "8 1 2" "2 25MiB 2" "4 256 3" "8 1 3"; do
             set -- $cfg
             build/mlir/bin/nova-compile compiler/mlir/test/Run/zero.nova --data-parallel=$1 --bucket=$2 --zero=$3 \
               --emit=llvm-ir 2>/dev/null > /tmp/ranks.ll

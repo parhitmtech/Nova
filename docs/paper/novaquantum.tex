@@ -416,7 +416,11 @@ interpreter and runtime perform the same operations in the same order, so they a
 each rank, a pass compiles copies of the program at stages 1 and 2, reads each one's peak from the same analysis the
 budgets use (a stage-2 gradient counts whole from its first accumulation to the sync, a share after), and takes the
 first stage that fits, explaining the choice. It first checks that sharding is legal: no weight's gradient is read,
-and no weight is read between the optimizer's steps, when each rank has updated only its share.
+and no weight is read between the optimizer's steps, when each rank has updated only its share. At stage 3 each rank
+keeps only a share of each weight too: a pass after autodiff inserts a gather of the whole weight before every op that
+reads it, in the forward and the backward pass, and the reference counting that frees tensors frees each gather after
+its one use. ZeRO-3's gather-and-free schedule thus follows from SSA and reference counting, with no scheduler. The
+weight's own gradient $a^\top g$ reads only its shape, so it gets no gather.
 
 % ===============================================================================================================
 \section{Experimental Procedure}
@@ -704,8 +708,9 @@ ranks under ThreadSanitizer, which found the one race of the first version: ever
 at the start of its \texttt{main}.
 
 \paragraph{Sharding.} Table~\ref{tab:zero} gives each rank's peak for Adam training on 4 ranks. Every stage gives one
-rank's weights to the last digit, and every measured peak equals the predicted one; given a budget of 36\,000 or
-32\,000 bytes per rank, the compiler chooses stage 1 or 2, and below every stage it takes stage 2 and recomputation.
+rank's weights to the last digit, and every measured peak equals the predicted one; given a budget of 36\,000,
+32\,000 or 30\,000 bytes per rank, the compiler chooses stage 1, 2 or 3, and below every stage it takes the stage that
+needs least and recomputation.
 
 \begin{table}[h]
 \centering
@@ -720,7 +725,8 @@ one rank, whole batch & 76{,}040 \\
 4 ranks, data parallel & 40{,}840 \\
 4 ranks, ZeRO stage 1 (optimizer state sharded) & 34{,}312 \\
 4 ranks, ZeRO stage 2 (gradients too) & 31{,}048 \\
-4 ranks, stage 2 and recomputation & 28{,}872 \\
+4 ranks, ZeRO stage 3 (weights too) & 27{,}784 \\
+4 ranks, stage 3 and recomputation & 25{,}736 \\
 \bottomrule
 \end{tabular}
 \end{table}

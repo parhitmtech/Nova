@@ -58,6 +58,9 @@ std::unique_ptr<mlir::Pass> createGradBucketsPass(int64_t bytes);
 // budget bytes, or the stage given (stage >= 0), as main's nova.zero
 std::unique_ptr<mlir::Pass> createZeroPass(int64_t budget, int64_t stage);
 
+// ZeRO's stage 3, after --nova-autodiff: each weight sharded after its mark, and gathered whole before each use
+std::unique_ptr<mlir::Pass> createShardWeightsPass();
+
 // Adds the passes the first four above need before them
 void prepareForMemoryPasses(mlir::OpPassManager& pm);
 

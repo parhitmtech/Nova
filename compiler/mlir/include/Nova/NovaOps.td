@@ -288,6 +288,9 @@ def Nova_GradStepOp : Nova_Op<"grad_step", [TypesMatchWith<"the rate is the tens
 //   nova.grads_wait %w1, %w2               waits until every bucket started is summed 
 //   nova.params_all_gather %w1, %w2        under ZeRO (P3), after the optimizer's steps on each rank's shares: every
 //                                          rank's shares of the weights to every rank
+//   nova.shard_weight %w                   ZeRO's stage 3, after requires_grad: the rank keeps only its share of w 
+//   %f = nova.gather_weight %w             stage 3, before each use of w: a new tensor, the whole of w, gathered from
+//                                         every rank's share; freed after the use, as any tensor is
 // Every rank runs the same collectives in the same order, so they meet; only rank 0 prints.
 // ─────────────────────────────────────────────────────────────────────────────
 
@@ -326,6 +329,19 @@ def Nova_ParamsAllGatherOp : Nova_Op<"params_all_gather"> {
     let summary = "the ranks' shares of the weights, gathered to every rank";
     let arguments =  (ins Arg<Variadic<Nova_TensorType>, "", [MemRead, MemWrite]>:$tensors);
     let assemblyFormat = "$tensors attr-dict `:` qualified(type($tensors))";
+}
+
+def Nova_ShardWeightOp : Nova_Op<"shard_weight"> {
+    let summary = "keep only this rank's share of a weight (ZeRO's stage 3)";
+    let arguments = (ins Arg<Nova_TensorType, "", [MemRead, MemWrite]>:$tensor);
+    let assemblyFormat = "$tensor attr-dict `:` qualified(type($tensor))";
+}
+
+def Nova_GatherWeightOp : Nova_Op<"gather_weight", [AllTypesMatch<["tensor", "result"]>, CanFail]> {
+    let summary = "the whole of a sharded weight, gathered from every rank (ZeRO's stage 3)";
+    let arguments = (ins Arg<Nova_TensorType, "", [MemRead]>:$tensor);
+    let results = (outs Res<Nova_TensorType, "a new tensor", [MemAlloc]>:$result);
+    let assemblyFormat = "$tensor attr-dict `:` qualified(type($result))";
 }
 
 // nova.adam_step %w, %lr   (Nova's adam_step(w, lr): an Adam step in place, PyTorch's defaults, then the gradient is 

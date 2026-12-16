@@ -314,8 +314,10 @@ needing half the memory, and CI runs the ranks under ThreadSanitizer.
 interpreted), whose moments are the state stage 1 shards. With a budget for each rank, a pass reads the peak of the
 program at stages 0, 1 and 2 from the analysis the budgets use and takes the first that fits; the runtime
 reduce-scatters the gradients, steps each rank's shares and gathers the weights, with the same communication as an
-all-reduce. On 4 ranks every stage gives one rank's weights, and every measured peak is the predicted one (40,840,
-34,312 and 31,048 bytes per rank). Stage 3 (sharded weights) is left for later. Next: **P4**, tensor parallelism.
+all-reduce. Stage 3 shards the weights too: a pass after autodiff gathers each weight just before each op that reads
+it, and reference counting frees it just after, which is ZeRO-3's schedule. On 4 ranks every stage gives one rank's
+weights, and every measured peak is the predicted one (40,840, 34,312, 31,048 and 27,784 bytes per rank). Next:
+**P4**, tensor parallelism.
 
 **E. A Triton backend for a simulated accelerator.**
 - A small accelerator defined for the project: a scratchpad memory, a DMA engine between it and main memory, a

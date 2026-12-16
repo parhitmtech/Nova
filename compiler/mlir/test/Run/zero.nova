@@ -2,24 +2,29 @@
 # RUN: nova-compile %s --data-parallel=4 -o %t.0 && env NOVA_MEMORY=1 %t.0 2>&1 | FileCheck %s --check-prefixes=CHECK,STAGE0
 # RUN: nova-compile %s --data-parallel=4 --zero=1 -o %t.1 && env NOVA_MEMORY=1 %t.1 2>&1 | FileCheck %s --check-prefixes=CHECK,STAGE1
 # RUN: nova-compile %s --data-parallel=4 --zero=2 -o %t.2 && env NOVA_MEMORY=1 %t.2 2>&1 | FileCheck %s --check-prefixes=CHECK,STAGE2
+# RUN: nova-compile %s --data-parallel=4 --zero=3 -o %t.3 && env NOVA_MEMORY=1 %t.3 2>&1 | FileCheck %s --check-prefixes=CHECK,STAGE3
 # RUN: nova-compile %s --data-parallel=4 --memory-budget=36000 --run 2>&1 | FileCheck %s --check-prefixes=CHECK,BUDGET1
 # RUN: nova-compile %s --data-parallel=4 --memory-budget=32000 --run 2>&1 | FileCheck %s --check-prefixes=CHECK,BUDGET2
-# RUN: nova-compile %s --data-parallel=4 --memory-budget=30000 --run 2>&1 | FileCheck %s --check-prefixes=CHECK,BOTH
+# RUN: nova-compile %s --data-parallel=4 --memory-budget=30000 --run 2>&1 | FileCheck %s --check-prefixes=CHECK,BUDGET3
+# RUN: nova-compile %s --data-parallel=4 --memory-budget=27000 --run 2>&1 | FileCheck %s --check-prefixes=CHECK,BOTH
 # RUN: nova-compile %s --data-parallel=4 --memory-budget=36000 --memory-report -o %t.r 2>&1 | FileCheck %s --check-prefix=PREDICTED1
 #
 # ZeRO (docs/DISTRIBUTED.md, P3): adam.nova's training as 4 ranks, each keeping a quarter of Adam's two moments
-# (stage 1) and of the gradients too (stage 2). The losses and weights are one rank's to the last digit printed, and
-# each rank's peak is what the compiler predicts. Given each rank's budget, the compiler takes the first stage that
-# fits; where none does, stage 2, and recomputation after it.
+# (stage 1), of the gradients too (stage 2), and of the weights themselves, each gathered whole only around its use
+# (stage 3). The losses and weights are one rank's to the last digit printed, and each rank's peak is what the
+# compiler predicts. Given each rank's budget, the compiler takes the first stage that fits; where none does, the
+# stage that needs least, and recomputation after it.
 
 # STAGE0: nova-memory: peak 40840 bytes
 # STAGE1: nova-memory: peak 34312 bytes
 # STAGE2: nova-memory: peak 31048 bytes
+# STAGE3: nova-memory: peak 27784 bytes
 # ONE: nova-memory: peak 76040 bytes
 # BUDGET1: remark: each rank can need 40840 bytes (39.9 KiB), over its budget of 36000 bytes (35.2 KiB): ZeRO's stage 1 shards the optimizer's state over the 4 ranks, so each can need 34312 bytes (33.5 KiB), with the same communication (a reduce-scatter and an all-gather in place of each all-reduce)
 # BUDGET2: remark: each rank can need 40840 bytes (39.9 KiB), over its budget of 32000 bytes (31.2 KiB): ZeRO's stage 2 shards the optimizer's state and the gradients over the 4 ranks, so each can need 31048 bytes (30.3 KiB)
-# BOTH: remark: each rank can need 40840 bytes (39.9 KiB), over its budget of 30000 bytes (29.3 KiB): ZeRO's stage 2 shards the optimizer's state and the gradients over the 4 ranks, and each can still need 31048 bytes (30.3 KiB)
-# BOTH: remark: the tensor of line {{[0-9]+}}, 4096 bytes (4.0 KiB), is made again here
+# BUDGET3: remark: each rank can need 40840 bytes (39.9 KiB), over its budget of 30000 bytes (29.3 KiB): ZeRO's stage 3 shards the optimizer's state, the gradients and the weights over the 4 ranks, so each can need 27784 bytes (27.1 KiB); each weight is gathered before each use, in the forward and the backward pass, half as much communication again
+# BOTH: remark: each rank can need 40840 bytes (39.9 KiB), over its budget of 27000 bytes (26.4 KiB): ZeRO's stage 3 shards the optimizer's state, the gradients and the weights over the 4 ranks, and each can still need 27784 bytes (27.1 KiB)
+# BOTH: remark: the tensor of line {{[0-9]+}}, {{[0-9]+}} bytes {{.*}}, is made again here
 # PREDICTED1: peak: 34312 bytes
 # CHECK: step 0 0.096084
 # CHECK-NEXT: step 1 0.091319
