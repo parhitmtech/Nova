@@ -25,8 +25,8 @@
 //                                               them and its gradients summed over them (docs/DISTRIBUTED.md, P2)
 //   --bucket=25MiB                              with it, how many bytes of gradients each sum over the ranks takes
 //                                               With --memory-budget too, the budget is each rank's, and a program over
-//                                               it is sharded by ZeRO's stage 1 or 2 where that fits (P3)
-//   --zero=2                                    with it, shard at this ZeRO stage (0, 1 or 2) whatever the budget
+//                                               it is sharded by ZeRO's stage 1, 2 or 3 where that fits (P3)
+//   --zero=2                                    with it, shard at this ZeRO stage (0 to 3) whatever the budget
 //   --run                                       compile in memory (LLVM's JIT) and run at once: no file written, no
 //                                               clang (the IDE's sandbox runs programs this way)
 //   --gpu                                       link with the GPU runtime (runtime/gpu: make there first), so the
@@ -109,7 +109,8 @@ static cl::opt<std::string> bucket("bucket", cl::desc("With --data-parallel, the
                                                       "the ranks"),
                                     cl::value_desc("25MiB"), cl::init("25MiB"));
 static cl::opt<int> zeroStage("zero", cl::desc("With --data-parallel, ZeRO's stage: 0, 1 (the optimizer's state "
-                              "sharded) or 2 (the gradients too); by the budget if not given"),
+                              "sharded), 2 (the gradients too) or 3 (the weights too); by the "
+                              "budget if not given"),
                               cl::init(-1));
 // 8GiB, 512MiB, 100KiB or a number of bytes; nullopt if text is none of these
 static std::optional<int64_t> parseSize(llvm::StringRef text)
@@ -345,6 +346,7 @@ int main(int argc, char** argv)
         mlir::PassManager buckets(&context, mlir::ModuleOp::getOperationName());
         buckets.addPass(nova::createAutodiffPass());
         buckets.addPass(nova::createGradBucketsPass(*bucketBytes));
+        buckets.addPass(nova::createShardWeightsPass());  // ZeRO's stage 3, if chosen
         if (mlir::failed(buckets.run(*module))) return 1;
     }
 

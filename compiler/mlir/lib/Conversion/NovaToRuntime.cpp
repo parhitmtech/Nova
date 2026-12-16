@@ -729,7 +729,10 @@ struct ConvertNovaToRuntime : mlir::PassWrapper<ConvertNovaToRuntime, mlir::Oper
         patterns.add<BucketLowering<nova::GradsWaitOp>>(converter, context, false, true);
         patterns.add<BucketLowering<nova::SyncGradsOp>>(converter, context, true, true);
         // ZeRO's gather of the weights: a bucket of them, nova_params_gather (which waits)
-        patterns.add<BucketLowering<nova::ParamsAllGatherOp>>(converter, context, true, false, "nova_params_gather"); 
+        patterns.add<BucketLowering<nova::ParamsAllGatherOp>>(converter, context, true, false, "nova_params_gather");
+        // ZeRO's stage 3: a weight sharded after its mark, and gathered whole before each use (it can go over a budget)
+        patterns.add<CallLowering<nova::ShardWeightOp>>(converter, context, "nova_shard_weight", false);
+        patterns.add<CallLowering<nova::GatherWeightOp>>(converter, context, "nova_gather_weight", true);  
         patterns.add<CountLowering<nova::RetainOp>>(converter, context, "nova_retain");
         patterns.add<CountLowering<nova::ReleaseOp>>(converter, context, "nova_release");
         patterns.add<FillLowering<nova::ZerosOp>>(converter, context, "nova_zeros");

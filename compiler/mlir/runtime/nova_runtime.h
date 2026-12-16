@@ -23,6 +23,7 @@ typedef struct NovaTensor
     // Sharded by ZeRO (docs/DISTRIBUTED.md, P3): this rank owns elements shard_lo to shard_hi - 1, of the gradient's
     // sum and the optimizer's state. At stage 2 the gradient lives in grad_shard between steps, and grad is null.
     int32_t sharded;
+    int32_t compact;                 // stage 3: data holds only the rank's share (its elements shard_lo to shard_hi - 1)
     int64_t shard_lo, shard_hi;
     double* grad_shard;
 } NovaTensor;

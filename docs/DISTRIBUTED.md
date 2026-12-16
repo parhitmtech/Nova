@@ -189,9 +189,10 @@ steps inside a function other than `main`; and ranks on GPUs, once compiled tens
 
 With `--data-parallel=N`, every rank holds a whole copy of the weights, the gradients and the optimizer's state. ZeRO
 (Rajbhandari et al.) notices that each rank's optimizer step needs only a share of the gradient's sum and of the
-state: so rank r keeps 1/N of the optimizer's state (stage 1), then also 1/N of each gradient (stage 2). The
-communication does not grow: a reduce-scatter (each rank gets its share of the sum) and an all-gather (each rank's
-updated share to every rank) move exactly the bytes of one all-reduce.
+state: so rank r keeps 1/N of the optimizer's state (stage 1), then also 1/N of each gradient (stage 2), then also
+1/N of each weight (stage 3). For stages 1 and 2 the communication does not grow: a reduce-scatter (each rank gets its
+share of the sum) and an all-gather (each rank's updated share to every rank) move exactly the bytes of one
+all-reduce. Stage 3 gathers each weight before each use instead, half as much communication again.
 
 ### An optimizer with state
 
@@ -206,22 +207,54 @@ training loop's second step has them from its first.
 
 With `--data-parallel` and `--memory-budget`, the budget is each rank's, as each GPU has its own memory. When the
 program does not fit, the `--nova-zero` pass compiles copies of it at stages 1 and 2 and reads each one's peak from
-the same analysis the budgets use; the first that fits is the program's stage (`nova.zero` on `main`). If none fits,
-it takes stage 2 anyway, since it saves the most at no cost in communication, and recomputation goes on from there.
-`--zero=N` chooses a stage instead. The analysis counts, per stage:
+the same analysis the budgets use; the first that fits is the program's stage (`nova.zero` on `main`), so stage 3's
+extra communication is paid only when the earlier stages do not fit. If none fits, it takes the stage that needs
+least, and recomputation goes on from there. `--zero=N` chooses a stage instead. The analysis counts, per stage:
 
 | | weights | gradients | Adam's moments |
 |---|---|---|---|
 | stage 0 | whole | whole | whole |
 | stage 1 | whole | whole | a share |
 | stage 2 | whole | a share, and the whole from its first `accumulate_grad` to the sync | a share |
+| stage 3 | a share, and each gather of the whole for as long as it lives | as stage 2 | a share |
 
 A share is the ring's longest chunk, ceil(size / N), so the formula is never below the program.
 
 ZeRO is legal only when each rank's optimizer step needs nothing but its share, so the pass checks the program first
 and names the reason when it cannot shard: a `tensor_grad` or `zero_grad` of a weight (each rank holds only a share of
 the gradient), a weight read between the optimizer's steps (each rank has updated only its share until the weights
-are gathered), or a weight with no optimizer step after its backward.
+are gathered), or a weight with no optimizer step after its backward. Stage 3 also refuses a weight changed after its
+mark by anything but the optimizer (or given to a call or a loop): the change would go to a gathered copy, which is
+freed.
+
+### Stage 3: each weight gathered around its use
+
+At stage 3 a pass after autodiff (`--nova-shard-weights`) shards each weight right after its mark
+(`nova.shard_weight`: the rank keeps its share and frees the rest) and puts a `nova.gather_weight` before every op that
+reads it, in the forward pass and in the backward pass autodiff wrote. Each gather is a new SSA value with one use, so
+the reference counting that frees tensors releases it right after that use. A weight is whole only around each use:
+gathered for the forward pass, freed, gathered again for the backward pass. That is ZeRO-3's schedule, and no pass
+plans it: it follows from SSA and reference counting. The pass must run after autodiff: before it, the forward pass
+would read a gathered copy, and the gradient would go to the copy.
+
+```
+nova.requires_grad %2
+nova.shard_weight %2
+...
+%9 = nova.gather_weight %2
+%10 = nova.matmul %8, %9
+nova.release %9
+...
+%19 = nova.gather_weight %3
+%20 = nova.matmul_grad_lhs %18, %11, %19      (g w2^T: needs the weight's values)
+nova.release %19
+%22 = nova.matmul_grad_rhs %18, %11, %3       (a^T g: only the weight's shape, so no gather)
+```
+
+The first version also gathered the weight for `nova.matmul_grad_rhs`, the weight's own gradient aᵀg. The runtime
+showed that op reads only the weight's shape, which a compact weight keeps, so it gets no gather: a third fewer
+gathers in the backward pass. The analysis runs the same pass before it counts, so each gather is counted for as long
+as it lives.
 
 ### What the passes and the runtime do
 
@@ -232,6 +265,9 @@ are gathered), or a weight with no optimizer step after its backward.
   rank (every tensor's share 0, then every tensor's share 1, ...), so rank r's shares are one chunk of the ring; the
   host ring now takes explicit chunk boundaries.
 - `adam_step` and `grad_step` update a sharded tensor's share only, with moments of the share's size.
+- At stage 3 a weight is compact: its data holds only the rank's share, while its shape and gradient stay whole, so
+  shape-only readers and the gradient's buckets do not change. A gather is an all-gather on the ring into a new
+  tensor, counted against the budget like any other.
 - At stage 2 the communication thread keeps the share of the summed gradient and frees the full gradient as soon as
   its bucket is scattered. A rank's two threads therefore count into one pair of memory counts, updated atomically.
 
@@ -246,10 +282,11 @@ last digit printed at every stage, and each rank's peak is exactly what the comp
 | 4 ranks, stage 0 | 40,840 |
 | 4 ranks, stage 1 | 34,312 |
 | 4 ranks, stage 2 | 31,048 |
-| 4 ranks, a budget of 30,000: stage 2 and recomputation | 28,872 |
+| 4 ranks, stage 3 | 27,784 |
+| 4 ranks, a budget of 27,000: stage 3 and recomputation | 25,736 |
 
 Stage 1 saves 6,528 bytes, three quarters of Adam's 8,704. With a budget of 36,000 bytes the compiler picks stage 1,
-with 32,000 stage 2, and says why:
+with 32,000 stage 2, with 30,000 stage 3, and says why:
 
 ```
 remark: each rank can need 40840 bytes (39.9 KiB), over its budget of 36000 bytes (35.2 KiB): ZeRO's stage 1 shards
@@ -257,12 +294,12 @@ the optimizer's state over the 4 ranks, so each can need 34312 bytes (33.5 KiB),
 reduce-scatter and an all-gather in place of each all-reduce)
 ```
 
-CI checks these (`test/Run/adam.nova`, `test/Run/zero.nova`, `test/Analysis/zero.mlir`), runs `adam.nova` against the
-interpreter, and runs stages 0 to 2 under ThreadSanitizer.
+Training with `grad_step` (`data-parallel.nova`) gives one rank's weights at every stage too. CI checks these
+(`test/Run/adam.nova`, `test/Run/zero.nova`, `test/Run/data-parallel.nova`, `test/Analysis/zero.mlir`), runs
+`adam.nova` against the interpreter, and runs stages 0 to 3 under ThreadSanitizer.
 
-Left for later: stage 3, which shards the weights themselves and gathers each before its use (in SSA each use could
-get its own gather, freed by reference counting after it, which is ZeRO-3's schedule); gathering the next step's
-weights while this step finishes (prefetching); and sharding on GPUs, with compiled tensor code there.
+Left for later: gathering a layer's weights while the layer before it runs (prefetching), with each collective waited
+for on its own rather than after everything queued before it; and sharding on GPUs, with compiled tensor code there.
 
 ## P4–P5, in outline
 

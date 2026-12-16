@@ -18,7 +18,9 @@
 // optimizer step needs. The bucket is laid out by rank (every tensor's share 0, then every tensor's share 1, ...), so
 // rank r's shares are one chunk of the ring. After the optimizer's steps, the weights' shares are all-gathered the same
 // way (nova_params_gather). A reduce-scatter and an all-gather move the bytes an all-reduce does. At stage 2 the full
-// gradient is freed once its sum is scattered, and the rank's share is kept (grad_shard).
+// gradient is freed once its sum is scattered, and the rank's share is kept (grad_shard). At stage 3 the weights too
+// are kept as shares (nova_shard_weight), and gathered whole before each use (nova_gather_weight), into a new tensor
+// the program frees after the use.
 #include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
@@ -38,13 +40,15 @@ typedef enum
     GRADS,          // a bucket's gradients, all-reduced (stage 0)
     GRAD_SHARES,    // a bucket's gradients, reduce-scattered: each rank its shares (stages 1 and 2)
     WEIGHTS,        // a bucket of weights, each rank's shares all-gathered (after a sharded optimizer step)
+    GATHER,         // stage 3: a compact weight's shares all-gathered into a new tensor (data)
 } Kind;
 
 // One collective over the ranks
 typedef struct Job 
 {
     Kind kind;
-    double* data;               // SUM: the tensor's elements
+    double* data;               // SUM: the tensor's elements; GATHER: where the whole weight goes
+
     size_t n;
     NovaTensor** tensors;       // the bucket's tensors
     int count;
@@ -188,6 +192,13 @@ static void run_job(int r, Job* job)
             pos += n;
         }
         free(flat);
+    }
+    else if (job->kind == GATHER)  // a compact weight's share, then every rank's, into data
+    {
+        NovaTensor* t = job->tensors[0];
+        for (int q = 0; q <= N; q++) at[q] = q < N ? share(t, q).offset : (size_t)t->size;
+        memcpy(job->data + at[r], t->data, (at[r + 1] - at[r]) * sizeof(double));
+        ring(NOVA_DIST_ALL_GATHER, r, job->data, at);
     }
     else  // WEIGHTS: each rank's shares to every rank
     {
@@ -381,4 +392,44 @@ int32_t nova_spmd(int64_t n, int32_t (*main)(void))
     free(ranks);
     ranks = NULL;
     return status;
+}
+
+// ZeRO's stage 3: t, a weight just marked, keeps only this rank's share; the rest is freed
+void nova_shard_weight(NovaTensor* t)
+{
+    Rank* r = me;
+    if (!r || zero_stage < 3 || t->compact) return;
+    nova_dist_chunk c = share(t, r->id);
+    double* mine = (double*)malloc((c.count ? c.count : 1) * sizeof(double));
+    memcpy(mine, t->data + c.offset, c.count * sizeof(double));
+    free(t->data);
+    t->data = mine;
+    t->compact = t->sharded = 1;
+    t->shard_lo = (int64_t)c.offset;
+    t->shard_hi = (int64_t)(c.offset + c.count);
+    nova_count_bytes(-(t->size - (int64_t)c.count) * (int64_t)sizeof(double));
+}
+
+// ZeRO's stage 3: a new tensor, the whole of t, gathered from every rank's share; the program frees it after its use.
+// Outside ranks, or of a tensor not sharded, a copy.
+NovaTensor* nova_gather_weight(int32_t line, NovaTensor* t)
+{
+    int64_t d[NOVA_MAX_RANK] = {0};
+    for (int32_t k = 0; k < t->rank; k++) d[k] = t->shape[k];
+    NovaTensor* whole = nova_zeros(line, t->rank, d[0], d[1], d[2], d[3], d[4], d[5]);
+    if (!me || !t->compact)
+    {
+        memcpy(whole->data, t->data, (size_t)t->size * sizeof(double));
+        return whole;
+    }
+    Job* job = (Job*)calloc(1, sizeof(Job));
+    job->kind = GATHER;
+    job->data = whole->data;
+    job->tensors = (NovaTensor**)malloc(sizeof(NovaTensor*));
+    job->tensors[0] = t;
+    job->count = 1;
+    job->n = (size_t)t->size;
+    enqueue(job);
+    nova_grads_wait();
+    return whole;
 }

@@ -4,12 +4,16 @@
 # RUN: nova-compile %s --data-parallel=4 --bucket=256 --run 2>&1 | FileCheck %s --check-prefixes=CHECK,BUCKETS
 # RUN: nova-compile %s --data-parallel=2 --run 2>&1 | FileCheck %s
 # RUN: not nova-compile %s --data-parallel=3 --run 2>&1 | FileCheck %s --check-prefix=UNEVEN
+# RUN: nova-compile %s --data-parallel=4 --zero=1 --run 2>/dev/null | FileCheck %s
+# RUN: nova-compile %s --data-parallel=4 --zero=2 --run 2>/dev/null | FileCheck %s
+# RUN: nova-compile %s --data-parallel=4 --zero=3 --run 2>/dev/null | FileCheck %s
 #
 # Data parallelism (docs/DISTRIBUTED.md, P2): the training step of micro-batch.nova, run as 4 ranks (threads), each
 # forward and backward on 16 of the batch's 64 rows, its gradients summed over the ranks. The losses and weights are
 # those of one rank on the whole batch, to the last digit printed; each rank's memory is less than half of it, since
 # it holds a quarter of the activations. In buckets of 256 bytes, w2's gradient, the last layer's, is final first, and
-# its sum starts while the backward pass goes on to w1's. (The peak is printed to stderr as the program ends, before
+# its sum starts while the backward pass goes on to w1's. At ZeRO's stages (P3), grad_step updates each rank's share
+# of the weights, and the numbers are the same. (The peak is printed to stderr as the program ends, before
 # stdout, which is buffered, is written.)
 
 # BUCKET: data-parallel.nova:{{[0-9]+}}:{{[0-9]+}}: remark: gradient bucket 0: 2 tensors, 4352 bytes (4.2 KiB), summed over the ranks after the backward pass

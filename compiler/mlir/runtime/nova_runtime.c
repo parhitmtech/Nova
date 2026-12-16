@@ -195,7 +195,7 @@ static NovaTensor* allocate(int32_t line, int32_t rank, const int64_t* shape)
     t->references = 1;
     t->grad = t->moment1 = t->moment2 = t->grad_shard = NULL;
     t->moments = t->steps = t->shard_lo = t->shard_hi = 0;
-    t->sharded = 0;
+    t->sharded = t->compact = 0;
     for (int32_t k = 0; k < rank; k++) t->shape[k] = shape[k];
     int64_t stride = 1;
     for (int32_t k = rank - 1; k >= 0; k--)
@@ -220,8 +220,9 @@ void nova_retain(NovaTensor* t)
 void nova_release(NovaTensor* t)
 {
     if (!t || --t->references > 0) return;
-    int64_t elements = t->size * (1 + (t->grad ? 1 : 0)) + (t->moment1 ? 2 * t->moments : 0) +
-                    (t->grad_shard ? t->shard_hi - t->shard_lo : 0);
+    int64_t elements = (t->compact ? t->shard_hi - t->shard_lo : t->size) + (t->grad ? t->size : 0) + 
+                       (t->moment1 ? 2 * t->moments : 0) + 
+                       (t->grad_shard ? t->shard_hi - t->shard_lo : 0);
     count_bytes(-elements * (int64_t)sizeof(double));
     free(t->data);
     free(t->grad);
@@ -448,7 +449,8 @@ void nova_grad_step(NovaTensor* t, double lr)
     if (!g) return;
     if (t->sharded)
     {
-        for (int64_t i = lo; i < hi; i++) t->data[i] -= lr * g[i - lo];
+        int64_t base = t->compact ? 0 : lo;  // a compact tensor holds only its share
+        for (int64_t i = lo; i < hi; i++) t->data[base + i - lo] -= lr * g[i - lo]; 
         memset(g, 0, (size_t)(hi - lo) * sizeof(double));
         if (t->grad) memset(t->grad, 0, (size_t)t->size * sizeof(double));
         return;
@@ -480,11 +482,12 @@ void nova_adam_step(NovaTensor* t, double lr)
     const double b1 = 0.9, b2 = 0.999, eps = 1e-8;
     t->steps++;
     double c1 = 1.0 - pow(b1, (double)t->steps), c2 = 1.0 - pow(b2, (double)t->steps);
+    double* d = t->data + (t->compact ? 0 : lo);  // a compact tensor (stage 3) holds only its share
     for (int64_t k = 0; k < n; k++)
     {
         t->moment1[k] = b1 * t->moment1[k] + (1.0 - b1) * g[k];
         t->moment2[k] = b2 * t->moment2[k] + (1.0 - b2) * g[k] * g[k];
-        t->data[lo + k] -= lr * (t->moment1[k] / c1) / (sqrt(t->moment2[k] / c2) + eps);
+        d[k] -= lr * (t->moment1[k] / c1) / (sqrt(t->moment2[k] / c2) + eps);
     }
     memset(g, 0, (size_t)n * sizeof(double));
     if (t->sharded && t->grad) memset(t->grad, 0, (size_t)t->size * sizeof(double)); 

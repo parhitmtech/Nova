@@ -657,10 +657,11 @@ memory budgets that choose ZeRO-style sharding, tensor parallelism as a compiler
   rank's on the whole batch, and each rank needs half the memory. The ranks are threads for now, since compiled
   tensor code runs on the CPU.
 - **P3 is done.** Nova gets `adam_step`, Adam with PyTorch's defaults, the same compiled as interpreted. With a memory
-  budget for each rank, the compiler picks ZeRO's stage: each rank keeps a quarter of Adam's state (stage 1), then of
-  the gradients too (stage 2), with the same communication. It reads each stage's peak off the same analysis as
-  budgets, and on 4 ranks the measured peaks equal the predicted ones: 40,840 bytes per rank, 34,312 at stage 1, 31,048
-  at stage 2, with one rank's weights to the last digit.
+  budget for each rank, the compiler picks ZeRO's stage: each rank keeps a quarter of Adam's state (stage 1), of the
+  gradients too (stage 2, both with the same communication), and of the weights too (stage 3). At stage 3 each weight
+  is gathered just before each op that reads it and freed just after, ZeRO-3's schedule falling out of SSA and
+  reference counting. On 4 ranks the measured peaks equal the predicted ones (40,840 bytes per rank, then 34,312,
+  31,048 and 27,784), with one rank's weights to the last digit.
 
 **Next.** A Triton backend for a simulated AI accelerator (E).
 
