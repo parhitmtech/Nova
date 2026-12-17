@@ -316,8 +316,13 @@ program at stages 0, 1 and 2 from the analysis the budgets use and takes the fir
 reduce-scatters the gradients, steps each rank's shares and gathers the weights, with the same communication as an
 all-reduce. Stage 3 shards the weights too: a pass after autodiff gathers each weight just before each op that reads
 it, and reference counting frees it just after, which is ZeRO-3's schedule. On 4 ranks every stage gives one rank's
-weights, and every measured peak is the predicted one (40,840, 34,312, 31,048 and 27,784 bytes per rank). Next:
-**P4**, tensor parallelism.
+weights, and every measured peak is the predicted one (40,840, 34,312, 31,048 and 27,784 bytes per rank).
+
+**P4a is closed.** Tensor parallelism as compiler passes: `shard(w, dim)` names a split, or the compiler chooses one
+itself; a propagation on the `nova` dialect gives every value a layout (whole, split, partial), puts in all-gathers
+and all-reduces where layouts disagree, and chooses between splitting a weight and gathering an activation by bytes
+moved, which finds Megatron-LM's column-then-row split. Autodiff knows the collectives' gradients. On 2, 4 and 8 ranks
+the weights are one rank's. Next: **P4b**, NovaLM's decoder split across 3 GPUs on SOL.
 
 **E. A Triton backend for a simulated accelerator.**
 - A small accelerator defined for the project: a scratchpad memory, a DMA engine between it and main memory, a

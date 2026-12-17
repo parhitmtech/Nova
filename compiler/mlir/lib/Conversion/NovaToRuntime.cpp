@@ -287,6 +287,27 @@ struct BucketLowering : mlir::OpConversionPattern<Op>
     }
 };
 
+// Tensor parallelism (docs/DISTRIBUTED.md, P4): nova.tp_slice %t {dim} is func.call @nova_tp_slice(line, t, dim),
+// nova.tp_all_gather likewise, each giving a new tensor
+template <typename Op>
+struct DimLowering : mlir::OpConversionPattern<Op>
+{
+    DimLowering(const mlir::TypeConverter& converter, mlir::MLIRContext* context, llvm::StringRef name)
+        : mlir::OpConversionPattern<Op>(converter, context), name(name) {}
+    llvm::StringRef name;
+
+    mlir::LogicalResult matchAndRewrite(Op op, typename Op::Adaptor adaptor,
+                                        mlir::ConversionPatternRewriter& rewriter) const override
+    {
+        mlir::Location loc = op.getLoc();
+        mlir::Value dim = rewriter.create<mlir::arith::ConstantOp>(loc, rewriter.getI64IntegerAttr(op.getDim()));
+        llvm::SmallVector<mlir::Value> args{i32(rewriter, loc, line_of(loc)), adaptor.getTensor(), dim};
+        mlir::Type result = this->getTypeConverter()->convertType(op.getResult().getType());
+        rewriter.replaceOp(op, call_runtime(rewriter, op, name, {result}, args).getResults());
+        return mlir::success();
+    }
+};
+
 // nova.vdb "fn" [texts] (args) is func.call @nova_vdb_fn(line, texts..., args...): each text a constant C string of
 // its own, a tensor a pointer to the runtime's NovaTensor (runtime/nova_vdb.c, NovaDB's C interface behind it)
 struct VdbLowering : mlir::OpConversionPattern<nova::VdbOp>
@@ -732,7 +753,12 @@ struct ConvertNovaToRuntime : mlir::PassWrapper<ConvertNovaToRuntime, mlir::Oper
         patterns.add<BucketLowering<nova::ParamsAllGatherOp>>(converter, context, true, false, "nova_params_gather");
         // ZeRO's stage 3: a weight sharded after its mark, and gathered whole before each use (it can go over a budget)
         patterns.add<CallLowering<nova::ShardWeightOp>>(converter, context, "nova_shard_weight", false);
-        patterns.add<CallLowering<nova::GatherWeightOp>>(converter, context, "nova_gather_weight", true);  
+        patterns.add<CallLowering<nova::GatherWeightOp>>(converter, context, "nova_gather_weight", true);
+        // Tensor parallelism: a shard hint the pass did not take (no --tensor-parallel) is a copy
+        patterns.add<CallLowering<nova::ShardHintOp>>(converter, context, "nova_copy", true);
+        patterns.add<DimLowering<nova::TpSliceOp>>(converter, context, "nova_tp_slice");
+        patterns.add<DimLowering<nova::TpAllGatherOp>>(converter, context, "nova_tp_all_gather");
+        patterns.add<CallLowering<nova::TpAllReduceOp>>(converter, context, "nova_tp_all_reduce", true);  
         patterns.add<CountLowering<nova::RetainOp>>(converter, context, "nova_retain");
         patterns.add<CountLowering<nova::ReleaseOp>>(converter, context, "nova_release");
         patterns.add<FillLowering<nova::ZerosOp>>(converter, context, "nova_zeros");

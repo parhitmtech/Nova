@@ -57,6 +57,7 @@ extern const map<string, TensorOp> TENSOR_OP_MAP = {
     {"zero_grad", TEN_ZERO_GRAD},
     {"grad_step", TEN_GRAD_STEP},
     {"adam_step", TEN_ADAM_STEP},
+    {"shard", TEN_SHARD},
     {"tensor_live_count", TEN_LIVE_COUNT},
     {"tensor_rank", TEN_RANK},
     {"tensor_dim", TEN_DIM},
@@ -143,7 +144,7 @@ const char* tensor_op_signature(TensorOp op)
         case TEN_MATMUL: case TEN_ADD: case TEN_SUB: case TEN_MUL: case TEN_DIV:
         case TEN_MSE_LOSS: case TEN_MSE_GRAD: case TEN_BCE_GRAD:
         case TEN_CE_LOSS: case TEN_CE_GRAD:                       return "TT";
-        case TEN_SCALE: case TEN_GET_ROW: case TEN_GRAD_STEP: case TEN_ADAM_STEP: case TEN_ADD_SCALAR:
+        case TEN_SCALE: case TEN_GET_ROW: case TEN_GRAD_STEP: case TEN_ADAM_STEP: case TEN_ADD_SCALAR: case TEN_SHARD:
         case TEN_DIM:                                             return "Tn";
         case TEN_CLIP: case TEN_SLICE_ROWS:                       return "Tnn";
         case TEN_SET_ROW:                                         return "TnT";

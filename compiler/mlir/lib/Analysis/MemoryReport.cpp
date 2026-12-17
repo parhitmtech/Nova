@@ -282,7 +282,7 @@ namespace
                     return dims;
                 }
                 if (isa<nova::ScaleOp, nova::AddScalarOp, nova::GradOp, nova::OnesLikeOp, nova::ReluOp, nova::SigmoidOp,
-                        nova::TanhOp, nova::GatherWeightOp>(op))
+                        nova::TanhOp, nova::GatherWeightOp, nova::ShardHintOp, nova::TpAllReduceOp>(op))
                 {
                     return shapes[op->getOperand(0)];  // the tensor's shape
                 }
@@ -1383,6 +1383,24 @@ namespace
         }
     };
 
+    // Under ranks, only rank 0 prints: each print goes inside scf.if (nova.rank == 0)
+    void onlyRankZeroPrints(ModuleOp module)
+    {
+        SmallVector<Operation*> prints;
+        module.walk([&](Operation* op) {
+            if (isa<nova::PrintOp, nova::PrintTextOp, nova::NewlineOp>(op)) prints.push_back(op);
+        });
+        for (Operation* print : prints)
+        {
+            OpBuilder b(print);
+            Location loc = print->getLoc();
+            Value zero = b.create<arith::ConstantIndexOp>(loc, 0);
+            Value first = b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::eq, b.create<nova::RankOp>(loc), zero);
+            auto only = b.create<scf::IfOp>(loc, first, /*withElseRegion=*/false);
+            print->moveBefore(only.thenBlock()->getTerminator());
+        }
+    }
+
     // Data parallelism (docs/DISTRIBUTED.md, P2). The program runs as N ranks, every one the whole of main, and each
     // training step that micro-batching could split (splittable, above) is split across them instead: rank r takes
     // rows r * k to (r + 1) * k of the step's data, k = rows / N, and runs the step's ops and backward on them. Its
@@ -1446,20 +1464,7 @@ namespace
             }
             for (const Step& s : steps) shard(s);
 
-            // Only rank 0 prints
-            SmallVector<Operation*> prints;
-            module.walk([&](Operation* op) {
-                if (isa<nova::PrintOp, nova::PrintTextOp, nova::NewlineOp>(op)) prints.push_back(op);
-            });
-            for (Operation* print : prints)
-            {
-                OpBuilder b(print);
-                Location loc = print->getLoc();
-                Value zero = b.create<arith::ConstantIndexOp>(loc, 0);
-                Value first = b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::eq, b.create<nova::RankOp>(loc), zero);
-                auto only = b.create<scf::IfOp>(loc, first, /*withElseRegion=*/false);
-                print->moveBefore(only.thenBlock()->getTerminator());
-            }
+            onlyRankZeroPrints(module);
             main->setAttr("nova.ranks", OpBuilder(main).getI64IntegerAttr(ranks));
         }
 
@@ -1910,6 +1915,394 @@ std::unique_ptr<Pass> nova::createZeroPass(int64_t budget, int64_t stage)
 
 std::unique_ptr<Pass> nova::createShardWeightsPass() { return std::make_unique<ShardWeights>(); }
 
+namespace
+{
+    // Tensor parallelism (docs/DISTRIBUTED.md, P4). Under --tensor-parallel=N every rank runs all of main, as with data
+    // parallelism, but on blocks of some tensors rather than on some of the rows. Each value is whole on every rank,
+    // split along a dimension (rank r has block r), or partial (the whole is the sum of the ranks' tensors). A 
+    // propagation, before autodiff, works out each value's layout from its op's, in the order the program runs:
+    //   a @ b      whole @ split columns: split columns, no communication (Megatron's column-parallel)
+    //              split columns @ split rows: partial (row-parallel): the ranks' products add up to the whole
+    //              split columns @ a weight not yet split: either split the weight along its rows (partial, summed
+    //              where it is next needed whole: an all-reduce of the product) or gather a (an all-gather), the one
+    //              that moves fewer bytes, which it explains
+    //   relu, sigmoid, tanh_t, + a number: the layout of their tensor; * a number: also partial
+    //   + - * /    the same split on both sides stays split; a split tensor and a weight split the weight to match
+    //   anything else (losses, sums, reads, prints) takes whole tensors
+    // Where an op needs a whole tensor and has a split one it gets nova.tp_all_gather, a partial one nova.tp_all_reduce,
+    // once for all the ops after it. Autodiff then differentiates the program with its collectives (each is the 
+    // other's adjoint), so each rank's weight gradients are those of its blocks, with no sum over the ranks.
+    class Propagation 
+    {
+        public:
+            enum class Kind { Whole, Split, Partial };
+            struct Layout
+            {
+                Kind kind = Kind::Whole;
+                int64_t dim = 0;
+            };
+
+            Propagation(func::FuncOp main, int64_t ranks, bool quiet)
+                : main(main), ranks(ranks), quiet(quiet), symbols(main), sizes(main, {}, &symbols, nullptr),
+                  dominance(main)
+            {
+            }
+
+            // Every shard hint a split, then every op in order; false if it fails
+            bool run()
+            {
+                SmallVector<nova::ShardHintOp> hints;
+                main.walk([&](nova::ShardHintOp h) { hints.push_back(h); });
+                for (nova::ShardHintOp hint : hints)
+                {
+                    OpBuilder b(hint);
+                    auto slice = b.create<nova::TpSliceOp>(hint.getLoc(), hint.getType(), hint.getTensor(), hint.getDimAttr());
+                    stands[slice.getResult()] = hint.getResult();
+                    hint.getResult().replaceAllUsesWith(slice.getResult());
+                    hint.erase();
+                    layouts[slice.getResult()] = {Kind::Split, slice.getDim()};
+                }
+                SmallVector<Operation*> ops;
+                main.walk<WalkOrder::PreOrder>([&](Operation* op) { ops.push_back(op); });
+                for (Operation* op : ops) visit(op);
+                return true;
+            }
+
+            // What a plan costs: the bytes each rank holds of the weights, and the bytes the collectives move in a 
+            // training step (inside a loop) and outside one
+            int64_t weightBytes()
+            {
+                int64_t total = 0;
+                main.walk([&](nova::RequiresGradOp mark) {
+                    std::optional<int64_t> b = bytes(mark.getTensor());
+                    if (b) total += layout(mark.getTensor()).kind == Kind::Split ? *b / ranks : *b;
+                });
+                return total;
+            }
+            double stepBytes = 0, otherBytes = 0;
+
+        private:
+            Layout layout(Value v)
+            {
+                auto it = layouts.find(v);
+                return it == layouts.end() ? Layout() : it->second;
+            }
+
+            // The bytes of v whole, if known: the program as written knows them, and an inserted value stands for one
+            std::optional<int64_t> bytes(Value v)
+            {
+                if (auto it = stands.find(v); it != stands.end()) v = it->second;
+                std::optional<SizeExpr> b = sizes.bytes(v);
+                return b ? b->value() : std::nullopt;
+            }
+
+            void count(Operation* at, double moved)
+            {
+                bool step = at->getParentOfType<scf::ForOp>() || at->getParentOfType<scf::WhileOp>();
+                (step ? stepBytes : otherBytes) += moved;
+            }
+
+            // Operand i of op made whole: a gather or a sum put in before it, or one already made that comes before it
+            void makeWhole(Operation* op, unsigned i)
+            {
+                if (i >= op->getNumOperands()) return;
+                Value v = op->getOperand(i);
+                Layout l = layout(v);
+                if (!isTensor(v) || l.kind == Kind::Whole) return;
+                auto it = wholes.find(v);
+                if (it != wholes.end() && dominance.properlyDominates(it->second.getDefiningOp(), op))
+                {
+                    op->setOperand(i, it->second);
+                    return;
+                }
+                OpBuilder b(op);
+                double n = double(ranks), whole = double(bytes(v).value_or(0));
+                Value w;
+                if (l.kind == Kind::Split)
+                {
+                    w = b.create<nova::TpAllGatherOp>(op->getLoc(), v.getType(), v, b.getI64IntegerAttr(l.dim)).getResult();
+                    count(op, (n - 1) / n * whole);
+                }
+                else 
+                {
+                    w = b.create<nova::TpAllReduceOp>(op->getLoc(), v.getType(), v).getResult();
+                    count(op, 2 * (n - 1) / n * whole);
+                }
+                stands[w] = stands.count(v) ? stands[v] : v;
+                wholes[v] = w;
+                op->setOperand(i, w);
+            }
+
+            void allWhole(Operation* op)
+            {
+                for (unsigned i = 0; i < op->getNumOperands(); i++) makeWhole(op, i);
+            }
+
+            // v's mark, if it is a weight not yet split: the tensor requires_grad marks
+            nova::RequiresGradOp weightMark(Value v)
+            {
+                if (layout(v).kind != Kind::Whole) return nullptr;
+                for (Operation* u : v.getUsers())
+                {
+                    if (auto mark = dyn_cast<nova::RequiresGradOp>(u)) return mark;
+                }
+                return nullptr;
+            }
+
+            // The weight w split along dim from its mark on: a slice just before the mark, which every use after takes
+            void splitWeight(Value w, nova::RequiresGradOp mark, int64_t dim)
+            {
+                OpBuilder b(mark);
+                auto slice = b.create<nova::TpSliceOp>(mark.getLoc(), w.getType(), w, b.getI64IntegerAttr(dim));
+                w.replaceUsesWithIf(slice.getResult(), [&](OpOperand& use) {
+                    return use.getOwner() != slice.getOperation() && dominance.dominates(slice.getOperation(), use.getOwner());
+                });
+                stands[slice.getResult()] = w;
+                layouts[slice.getResult()] = {Kind::Split, dim};
+            }
+
+            void visit(Operation* op)
+            {
+                if (isa<nova::TpSliceOp, nova::TpAllGatherOp, nova::TpAllReduceOp>(op)) return;  // its own
+                // A weight's own ops act on what the rank holds: its block, its block's gradient
+                if (isa<nova::RequiresGradOp, nova::GradStepOp, nova::AdamStepOp, nova::ZeroGradOp>(op)) return;
+                if (auto grad = dyn_cast<nova::GradOp>(op))
+                {
+                    layouts[grad.getResult()] = layout(grad.getTensor());
+                    return;
+                }
+                if (op->getNumRegions() > 0) return allWhole(op);  // what goes into a loop or a branch is whole
+                if (auto matmul = dyn_cast<nova::MatmulOp>(op)) return  visitMatmul(matmul);
+                if (isa<nova::ScaleOp>(op))
+                {
+                    layouts[op->getResult(0)] = layout(op->getOperand(0));
+                    return;
+                }
+                if (isa<nova::ReluOp, nova::SigmoidOp, nova::TanhOp, nova::AddScalarOp>(op))
+                {
+                    if (layout(op->getOperand(0)).kind == Kind::Partial) makeWhole(op, 0);
+                    layouts[op->getResult(0)] = layout(op->getOperand(0));
+                    return;
+                }
+                if (isa<nova::AddOp, nova::SubOp, nova::MulOp, nova::DivOp>(op)) return visitElementwise(op);
+                allWhole(op);  // anything else takes whole tensors, and makes whole ones
+            }
+
+            void visitElementwise(Operation* op)
+            {
+                Layout a = layout(op->getOperand(0)), b = layout(op->getOperand(1));
+                bool linear = isa<nova::AddOp, nova::SubOp>(op);
+                if (a.kind == b.kind && a.dim == b.dim && (a.kind != Kind::Partial || linear))
+                {
+                    layouts[op->getResult(0)] = a;
+                    return;
+                }
+                // A split tensor and a weight: the weight split to match
+                for (unsigned i = 0; i < 2; i++)
+                {
+                    Layout mine = i ? b : a, other = i ? a : b;
+                    if (other.kind != Kind::Split || mine.kind != Kind::Whole) continue;
+                    if (nova::RequiresGradOp mark = weightMark(op->getOperand(i)))
+                    {
+                        splitWeight(op->getOperand(i), mark, other.dim);
+                        layouts[op->getResult(0)] = other;
+                        return;
+                    }
+                }
+                allWhole(op);
+            }
+
+            void visitMatmul(nova::MatmulOp op)
+            {
+                if (layout(op.getLhs()).kind == Kind::Partial) makeWhole(op, 0);
+                if (layout(op.getRhs()).kind == Kind::Partial) makeWhole(op, 1);
+                Layout a = layout(op.getLhs()), b = layout(op.getRhs());
+                auto set = [&](Layout l) { layouts[op.getResult()] = l; };
+                if (a.kind == Kind::Whole && b.kind == Kind::Whole) return set({});
+                if (a.kind == Kind::Whole && b.kind == Kind::Split && b.dim == 1) return set({Kind::Split, 1});
+                if (a.kind == Kind::Split && a.dim == 1 && b.kind == Kind::Split && b.dim == 0) return set({Kind::Partial, 0});
+                if (a.kind == Kind::Split && a.dim == 0 && b.kind == Kind::Whole) return set({Kind::Split, 0});
+                if (a.kind == Kind::Split && a.dim == 1 && b.kind == Kind::Whole)
+                {
+                    // Split the weight along its rows (an all-reduce of the product, where it is next needed whole),
+                    // or gather the left side (an all-gather of it): the fewer bytes
+                    nova::RequiresGradOp mark = weightMark(op.getRhs());
+                    std::optional<int64_t> product = bytes(op.getResult()), left = bytes(op.getLhs());
+                    if (mark && product && left)
+                    {
+                        double n = double(ranks);
+                        double reduce = 2.0 * (n - 1) / n * double(*product), gather = (n - 1) / n * double(*left);
+                        if (reduce <= gather)
+                        {
+                            if (!quiet)
+                            {
+                                emitRemark(op.getLoc()) << "the weight of line " << lineOf(op.getRhs().getLoc())
+                                                        << " is split along its rows, to match the left side, split "
+                                                        << "along its columns: the ranks sum this product (an "
+                                                        << "all-reduce of " << amount(*product) << ") instead of "
+                                                        << "gathering the left side (" << amount(*left) << ")";
+                            }
+                            splitWeight(op.getRhs(), mark, 0);
+                            return set({Kind::Partial, 0});
+                        }
+                        if (!quiet)
+                        {
+                            emitRemark(op.getLoc()) << "the left side, split along its columns, is gathered ("
+                                                    << amount(*left) << ") rather than the weight of line "
+                                                    << lineOf(op.getRhs().getLoc()) << " split along its rows: the "
+                                                    << "ranks would sum this product, an all-reduce of "
+                                                    << amount(*product);
+                        }
+                        makeWhole(op, 0);
+                        return set({});
+                    }
+                    allWhole(op);
+                    set({});
+                }
+            }
+
+        public: 
+            static int64_t lineOf(Location loc)
+            {
+                if (auto file = dyn_cast<FileLineColLoc>(loc)) return file.getLine();
+                if (auto fused = dyn_cast<FusedLoc>(loc))
+                {
+                    for (Location l : fused.getLocations())
+                    {
+                        if (int64_t line = lineOf(l)) return line;
+                    }
+                }
+                return 0;
+            }
+
+        private:
+            func::FuncOp main;
+            int64_t ranks;
+            bool quiet;
+            nova::Symbols symbols;
+            Shapes sizes;  // of the program as written: the whole sizes, for the costs
+            DominanceInfo dominance;
+            llvm::DenseMap<Value, Layout> layouts;
+            llvm::DenseMap<Value, Value> stands;  // an inserted value, and the one in the program as written it stands for
+            llvm::DenseMap<Value, Value> wholes;  // a split or partial value, and its whole made last
+    };
+
+    // The pass: the layouts from the tensors shard() names; or, if it names none, from the split the compiler finds
+    // best. It tries each weight (each tensor requires_grad marks) split along its rows and along its columns, where
+    // the ranks divide them, propagates each on a copy of the program, and takes the plan that leaves each rank the 
+    // least of the weights (tensor parallelism is for memory), and of those the one whose collectives move the fewest
+    // bytes in a training step. Only rank 0 prints.
+    struct TensorParallel : PassWrapper<TensorParallel, OperationPass<ModuleOp>>
+    {
+        MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(TensorParallel)
+
+        TensorParallel() = default;
+        TensorParallel(const TensorParallel& other) : PassWrapper(other) {}
+        explicit TensorParallel(int64_t n) { ranks = n; }
+
+        StringRef getArgument() const override { return "nova-tensor-parallel"; }
+        StringRef getDescription() const override
+        {
+            return "Split tensors over the ranks (those shard() names, or the best the compiler finds), with the "
+                   "collectives their uses need";
+        }
+        void getDependentDialects(DialectRegistry& registry) const override
+        {
+            registry.insert<arith::ArithDialect, scf::SCFDialect>();
+        }
+
+        // Weight k (in walk order) of f, with its mark, as a shard hint along dim: the uses after the mark take it
+        static bool hint(func::FuncOp f, size_t k, int64_t dim)
+        {
+            SmallVector<nova::RequiresGradOp> marks;
+            f.walk([&](nova::RequiresGradOp m) { marks.push_back(m); });
+            if (k >= marks.size()) return false;
+            nova::RequiresGradOp mark = marks[k];
+            Value w = mark.getTensor();
+            DominanceInfo dominance(f);
+            OpBuilder b(mark);
+            auto h = b.create<nova::ShardHintOp>(mark.getLoc(), w.getType(), w, b.getI64IntegerAttr(dim));
+            w.replaceUsesWithIf(h.getResult(), [&](OpOperand& use) {
+                return use.getOwner() != h.getOperation() && dominance.dominates(h.getOperation(), use.getOwner());
+            });
+            return true;
+        }
+
+        void runOnOperation() override
+        {
+            ModuleOp module = getOperation();
+            auto main = module.lookupSymbol<func::FuncOp>("main");
+            if (!main || main.isExternal() || ranks < 2) return;
+            bool named = main.walk([](nova::ShardHintOp) { return WalkResult::interrupt(); }).wasInterrupted();
+            if (!named && failed(choose(module, main))) return signalPassFailure();
+            Propagation(main, ranks, /*quiet=*/false).run();
+            onlyRankZeroPrints(module);
+            main->setAttr("nova.ranks", OpBuilder(main).getI64IntegerAttr(ranks));
+        }
+
+        // The best split of one weight, as a shard hint in main; or an error if no weight splits
+        LogicalResult choose(ModuleOp module, func::FuncOp main)
+        {
+            SmallVector<nova::RequiresGradOp> marks;
+            main.walk([&](nova::RequiresGradOp m) { marks.push_back(m); });
+            nova::Symbols symbols(main);
+            Shapes shapes(main, {}, &symbols, nullptr);
+            struct Plan 
+            {
+                size_t weight;
+                int64_t dim, held;
+                double step, other;
+            };
+            std::optional<Plan> best;
+            int64_t whole = 0;
+            for (size_t k = 0; k < marks.size(); k++)
+            {
+                Shape s = shapes.shape(marks[k].getTensor());
+                if (!s || s->size() != 2) continue;
+                for (int64_t dim = 0; dim < 2; dim++)
+                {
+                    std::optional<int64_t> size = (*s)[dim].value();
+                    if (!size || *size % ranks != 0) continue;
+                    OwningOpRef<ModuleOp> copy = module.clone();
+                    auto f = copy->lookupSymbol<func::FuncOp>("main");
+                    if (!hint(f, k, dim)) continue;
+                    Propagation trial(f, ranks, /*quiet=*/true);
+                    trial.run();
+                    Plan p{k, dim, trial.weightBytes(), trial.stepBytes, trial.otherBytes};
+                    if (!best || std::tie(p.held, p.step, p.other) < std::tie(best->held, best->step, best->other))
+                    {
+                        best = p;
+                    }
+                }
+                if (std::optional<SizeExpr> b = shapes.bytes(marks[k].getTensor()))
+                {
+                    if (std::optional<int64_t> v = b->value()) whole += *v;
+                }
+            }
+            if (!best)
+            {
+                main.emitError() << "tensor parallelism found no weight (no tensor requires_grad marks) whose rows or "
+                                    "columns split evenly over "
+                                 << int64_t(ranks) << " ranks; shard(t, dim) names one";
+                return failure();
+            }
+            nova::RequiresGradOp mark = marks[best->weight];
+            emitRemark(mark.getLoc()) << "no tensor is named by shard(), so the compiler splits the weight of line "
+                                      << Propagation::lineOf(mark.getTensor().getLoc()) << " along its "
+                                      << (best->dim ? "columns" : "rows") << ": of the splits it tried, this one "
+                                      << "leaves each rank the least of the weights (" << amount(best->held) << " of "
+                                      << amount(whole) << ") and moves " << amount(int64_t(best->step + 0.5))
+                                      << " in each training step";
+            hint(main, best->weight, best->dim);
+            return success();
+        }
+
+        Option<int64_t> ranks{*this, "ranks", llvm::cl::desc("How many ranks the program runs as"), llvm::cl::init(1)};
+    };
+}
+
+std::unique_ptr<Pass> nova::createTensorParallelPass(int64_t ranks) { return std::make_unique<TensorParallel>(ranks); }
+
 std::unique_ptr<Pass> nova::createDataParallelPass(int64_t ranks) { return std::make_unique<DataParallel>(ranks); }
 std::unique_ptr<Pass> nova::createGradBucketsPass(int64_t bytes) { return std::make_unique<GradBuckets>(bytes); }
 
@@ -1941,6 +2334,7 @@ void nova::registerAnalysisPasses()
     PassRegistration<GradBuckets>();  // after it: --nova-grad-buckets=bytes=1024
     PassRegistration<Zero>();         // between them: --nova-zero=budget=60000, or stage=2
     PassRegistration<ShardWeights>();   // after autodiff, at stage 3: --nova-shard-weights
+    PassRegistration<TensorParallel>();  // before autodiff: --nova-tensor-parallel=ranks=4
     PassPipelineRegistration<>("nova-memory-report", "Print each function's tensors, their sizes and its peak memory",
                                [](OpPassManager& pm) {
                                 prepareForMemoryPasses(pm);

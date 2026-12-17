@@ -27,6 +27,9 @@
 //                                               With --memory-budget too, the budget is each rank's, and a program over
 //                                               it is sharded by ZeRO's stage 1, 2 or 3 where that fits (P3)
 //   --zero=2                                    with it, shard at this ZeRO stage (0 to 3) whatever the budget
+//   --tensor-parallel=4                         run main as 4 ranks, each holding blocks of the tensors shard() names
+//                                               (or, if none, of the split the compiler finds best), with the
+//                                               collectives their uses need put in (docs/DISTRIBUTED.md, P4)
 //   --run                                       compile in memory (LLVM's JIT) and run at once: no file written, no
 //                                               clang (the IDE's sandbox runs programs this way)
 //   --gpu                                       link with the GPU runtime (runtime/gpu: make there first), so the
@@ -105,6 +108,10 @@ static cl::opt<std::string> memoryBudget("memory-budget", cl::desc("An error if 
 static cl::opt<int> dataParallel("data-parallel", cl::desc("Run main as this many ranks, splitting each training "
                                                            "step's rows across them"),
                                 cl::init(1));
+static cl::opt<int> tensorParallel("tensor-parallel", cl::desc("Run main as this many ranks, splitting tensors "
+                                                               "across them: those shard() names, or the compiler's "
+                                                               "choice"),
+                                   cl::init(1));
 static cl::opt<std::string> bucket("bucket", cl::desc("With --data-parallel, the bytes of gradients in each sum over "
                                                       "the ranks"),
                                     cl::value_desc("25MiB"), cl::init("25MiB"));
@@ -182,6 +189,20 @@ int main(int argc, char** argv)
                                                 << "\n";
             return 1;
     }
+
+    // Tensor parallelism (P4), first, like data parallelism; the two together are not built yet
+    if (tensorParallel > 1)
+    {
+        if (dataParallel > 1)
+        {
+            llvm::errs() << "nova-compile: error: --tensor-parallel and --data-parallel together are not built yet\n";
+            return 1;
+        }
+        mlir::PassManager split(&context, mlir::ModuleOp::getOperationName());
+        split.addPass(nova::createTensorParallelPass(tensorParallel));
+        if (mlir::failed(split.run(*module))) return 1;
+    }
+
     // Data parallelism (docs/DISTRIBUTED.md, P2), first: every pass after sees one rank's share of each step
     if (dataParallel > 1)
     {

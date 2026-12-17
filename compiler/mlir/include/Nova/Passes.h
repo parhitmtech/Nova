@@ -58,6 +58,10 @@ std::unique_ptr<mlir::Pass> createGradBucketsPass(int64_t bytes);
 // budget bytes, or the stage given (stage >= 0), as main's nova.zero
 std::unique_ptr<mlir::Pass> createZeroPass(int64_t budget, int64_t stage);
 
+// Tensor parallelism (docs/DISTRIBUTED.md, P4), before --nova-autodiff: the tensors shard() names split over the 
+// ranks, every value's layout worked out, and the collectives its uses need put in; main gets nova.ranks
+std::unique_ptr<mlir::Pass> createTensorParallelPass(int64_t ranks); 
+
 // ZeRO's stage 3, after --nova-autodiff: each weight sharded after its mark, and gathered whole before each use
 std::unique_ptr<mlir::Pass> createShardWeightsPass();
 

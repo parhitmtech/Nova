@@ -10,7 +10,7 @@ budgets that choose how to shard, and tensor parallelism as a compiler pass.
 | **P1** | Collectives across the GPUs of one node: all-reduce, reduce-scatter, all-gather, by a ring of our own | NCCL, opened at run time, as cuBLAS was for the matmul |
 | **P2** | Data parallelism in the language: the compiler splits each training step's rows across ranks and sums the gradients in buckets, overlapped with the backward pass | the same training on one rank with the whole batch |
 | **P3** | Memory budgets that choose ZeRO-style sharding when a step does not fit each rank | the budget's formula against measured peaks |
-| **P4** | Tensor parallelism: sharding annotations, a propagation pass on the `nova` dialect, collectives inserted, a communication cost model; NovaLM inference on 2–4 GPUs | the same tokens as one GPU |
+| **P4** | Tensor parallelism: sharding annotations or the compiler's own choice, a propagation pass on the `nova` dialect, collectives inserted, a communication cost model; NovaLM inference on 3 GPUs | one rank's numbers; the same tokens as one GPU |
 | **P5** | Several nodes (MPI over InfiniBand), topology-aware collectives | scaling curves |
 
 The bar is the same as everywhere in the project: a distributed result must equal the single-GPU result. Integers
@@ -301,15 +301,97 @@ Training with `grad_step` (`data-parallel.nova`) gives one rank's weights at eve
 Left for later: gathering a layer's weights while the layer before it runs (prefetching), with each collective waited
 for on its own rather than after everything queued before it; and sharding on GPUs, with compiled tensor code there.
 
-## P4–P5, in outline
+## P4. Tensor parallelism
 
-- **P4. Tensor parallelism.** A tensor's layout across GPUs is part of its type, for example split along its
-  columns over a mesh of 4. A propagation pass on the `nova` dialect works out every other value's layout, and
-  inserts a collective wherever an operation's inputs disagree (an all-reduce after a row-split matmul, an
-  all-gather before an operation that needs the whole tensor). This is what GSPMD and Shardy do for XLA, and what
-  MLIR's mesh dialect describes. A cost model (bytes moved over link bandwidth, against the compute saved) chooses
-  between layouts. The first program is NovaLM's decoder on 2–4 GPUs, with its projections split as Megatron-LM
-  splits them, giving exactly the tokens of one GPU.
+Data parallelism gives each rank some of the rows; tensor parallelism gives each rank a block of the weights. Each
+rank then holds less of the model and does a share of each matrix product, at the cost of communication inside every
+layer. P4 is in two parts: P4a, tensor parallelism as compiler passes on the `nova` dialect, checked on CPU threads as
+P2 and P3 are; and P4b, NovaLM's decoder split across GPUs on SOL.
+
+### Layouts
+
+Under `--tensor-parallel=N` every value has one of three layouts, as in GSPMD and Shardy:
+
+- **whole**: every rank has all of it;
+- **split** along a dimension: rank r has block r (rows, or columns);
+- **partial**: every rank has a tensor of the whole's shape, and the whole is their sum (what a row-parallel matrix
+  product leaves).
+
+`shard(w, dim)` in Nova names a split (on one rank, and in the interpreter, it is a copy). The pass
+`--nova-tensor-parallel`, before autodiff, works out every other value's layout in the order the program runs. A
+matrix product of a whole value and a column-split weight is column-split, with no communication (Megatron-LM's
+column-parallel layer); of a column-split value and a row-split weight, it is partial (the row-parallel layer).
+Activations keep their tensor's layout, and a bias added to a split value is split to match. Where an op needs a whole
+tensor (a loss, a read, a print) and has a split one, the pass puts in `nova.tp_all_gather`; a partial one,
+`nova.tp_all_reduce`. Each collective is made once, and every later op that needs the whole uses it.
+
+### The cost model
+
+When a column-split value meets a weight not yet split, there are two ways on: split the weight along its rows (the
+product is partial, summed with an all-reduce where it is next needed whole), or gather the value (an all-gather). The
+pass counts the bytes each moves (2(N−1)/N of the product for the all-reduce, (N−1)/N of the value for the
+all-gather), takes the smaller, and says so:
+
+```
+remark: the weight of line 49 is split along its rows, to match the left side, split along its columns: the ranks sum
+this product (an all-reduce of 512 bytes) instead of gathering the left side (16384 bytes (16.0 KiB))
+```
+
+So given only the first layer's weight split along its columns, the compiler splits the second along its rows: the
+two-layer split Megatron-LM writes by hand. With a wide second weight (a 32 KiB product) it gathers the 16 KiB value
+instead.
+
+### The compiler's own choice
+
+With no `shard()`, the pass chooses. It tries each weight (each tensor `requires_grad` marks) split along its rows
+and along its columns, where the ranks divide them; propagates each on a copy of the program, the cost model making
+its choices inside each; and keeps the plan that leaves each rank the least of the weights (memory is what tensor
+parallelism is for), and of those the one whose collectives move the fewest bytes in a training step:
+
+```
+remark: no tensor is named by shard(), so the compiler splits the weight of line 18 along its columns: of the splits it
+tried, this one leaves each rank the least of the weights (1152 bytes (1.1 KiB) of 4608 bytes (4.5 KiB)) and moves 768
+bytes in each training step
+```
+
+On the test network it finds the same split as the one named by hand. Mainstream frameworks ask for the split
+(Megatron-LM's layers, PyTorch's DTensor plans) or for a few annotations that are then propagated (JAX); searching
+every op's layout jointly, as Alpa does with an integer program, is the step past this, which tries one seed weight at
+a time and lets propagation and the cost model do the rest.
+
+### Gradients
+
+Autodiff differentiates the program with its collectives, which are each other's adjoints: an all-reduce's gradient
+is its result's (whole on every rank, each rank's part counted once); an all-gather's is this rank's block of its
+result's (`nova.tp_slice`); a slice's is the ranks' blocks joined. Under Megatron's split each rank's weight
+gradients are then exactly those of its blocks, with no communication in the backward pass at all.
+
+### Results (P4a)
+
+`tensor-parallel.nova` trains micro-batch.nova's network with a bias and Adam, its first weight named by
+`shard(w1, 1)`. At 2, 4 and 8 ranks the losses and weights are one rank's to the last digit printed (and the
+interpreter's), and each rank needs less memory:
+
+| Ranks | Peak per rank |
+|---|---|
+| 1 | 93,448 bytes |
+| 2 | 51,336 |
+| 4 | 30,280 |
+| 8 | 19,752 |
+
+`tensor-parallel-auto.nova` is the same program with no `shard()`: the compiler's choice gives the same numbers and the
+same memory. CI checks both, the IR the pass writes (`test/Analysis/tensor-parallel.mlir`: the layouts, both of the
+cost model's choices, the backward pass with no collective, the automatic choice), and runs the ranks under
+ThreadSanitizer.
+
+Left for later: tensor and data parallelism together (a 2-D mesh of ranks), splits of tensors of rank above 2, sizes
+the ranks do not divide, and searching several seed weights at once.
+
+## P4b and P5, in outline
+
+- **P4b. NovaLM on GPUs.** SmolLM2-135M's decoder split as Megatron-LM splits it, with P1's transport for the
+  all-reduces: each attention block's heads and each MLP's columns, then rows. SmolLM2 has 9 query heads on 3
+  key/value heads, so it splits over 3 GPUs. Checked against one GPU: the same tokens.
 - **P5. Several nodes.** Ranks become processes (MPI), the transport sends over InfiniBand between nodes and NVLink
   within one, and the ring is ordered so that each node's GPUs are adjacent (topology awareness). Possibly pipeline
   parallelism. This depends on SOL giving multi-node GPU jobs.

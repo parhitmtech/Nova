@@ -196,7 +196,7 @@ jobs:
         run: ninja -C build/mlir check-nova
       # A program run as ranks (--data-parallel, docs/DISTRIBUTED.md P2) is threads that share gradients: compiled
       # with the runtime under ThreadSanitizer, at 2 to 8 ranks and buckets down to one gradient each
-      - name: Data parallelism's ranks under ThreadSanitizer
+      - name: Data and tensor parallelism's ranks under ThreadSanitizer
         run: |
           R=compiler/mlir/runtime
           # ... and at ZeRO's stages (P3), where the communication threads also free gradients and gather weights
@@ -208,6 +208,17 @@ jobs:
               $R/nova_quantum.c $R/nova_vdb.c $R/gpu/dist/ring.c -lpthread -lm -o /tmp/ranks
             for i in 1 2 3; do TSAN_OPTIONS=halt_on_error=1 /tmp/ranks > /dev/null; done
             echo "$1 ranks, buckets of $2, ZeRO stage $3: no races"
+          done
+          # ... and tensor parallelism (P4): the layouts named by shard() and the ones the compiler chooses
+          for prog in tensor-parallel tensor-parallel-auto; do
+            for n in 2 4 8; do
+              build/mlir/bin/nova-compile compiler/mlir/test/Run/$prog.nova --tensor-parallel=$n --emit=llvm-ir \
+                2>/dev/null > /tmp/ranks.ll
+              clang-20 -g -O1 -fsanitize=thread -Wno-override-module /tmp/ranks.ll $R/nova_runtime.c $R/nova_ranks.c \
+                $R/nova_quantum.c $R/nova_vdb.c $R/gpu/dist/ring.c -lpthread -lm -o /tmp/ranks
+              for i in 1 2 3; do TSAN_OPTIONS=halt_on_error=1 /tmp/ranks > /dev/null; done
+              echo "$prog, $n ranks: no races"
+            done
           done
       # Nova's @kernel functions given to Triton's own compiler, which takes their Triton IR to PTX without a GPU
       # (docs/KERNELS.md; test/Kernel/triton.nova)
