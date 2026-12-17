@@ -25,6 +25,10 @@
 //   sum_rows a       a: g, the 1 x cols row, in each of a's rows (nova.broadcast_rows)
 //   mse_loss p, t    p: 2 / size * g * (p - t) (nova.mse_loss_grad); t: none, as in the interpreter, which treats the
 //                    target as data even when it has a gradient
+//   tensor parallelism's collectives (docs/DISTRIBUTED.md, P4), each the other's adjoint:
+//   tp_all_reduce p  p: g (the sum is whole on every rank; each rank's part counts once)
+//   tp_all_gather s  s: this rank's block of g (nova.tp_slice)
+//   tp_slice t       t: every rank's block of g, joined (nova.tp_all_gather): t is whole on every rank
 // The loss's own gradient is ones (nova.ones_like). An intermediate used twice gets the sum of its gradients; a marked
 // tensor gets each one added as it comes, in the interpreter's order.
 //
@@ -53,8 +57,8 @@ namespace
     bool differentiable(Operation* op)
     {
         return isa<nova::AddOp, nova::SubOp, nova::MulOp, nova::DivOp, nova::ScaleOp, nova::AddScalarOp, nova::MatmulOp,
-                   nova::TransposeOp, nova::ReluOp, nova::SigmoidOp, nova::TanhOp, nova::SumRowsOp,
-                   nova::MseLossOp>(op);
+                   nova::TransposeOp, nova::ReluOp, nova::SigmoidOp, nova::TanhOp, nova::SumRowsOp, nova::MseLossOp,
+                   nova::TpAllReduceOp, nova::TpAllGatherOp, nova::TpSliceOp>(op);
     }
 
     bool marks(func::FuncOp f)
@@ -340,6 +344,18 @@ namespace
                 {
                     Value p = mse.getPred();
                     if (wants(p, op)) give(p, b.create<nova::MseLossGradOp>(loc, t, g, p, mse.getTarget()), op);
+                }
+                else if (auto reduce = dyn_cast<nova::TpAllReduceOp>(op))
+                {
+                    give(reduce.getTensor(), g, op);
+                }
+                else if (auto gather = dyn_cast<nova::TpAllGatherOp>(op))
+                {
+                    give(gather.getTensor(), b.create<nova::TpSliceOp>(loc, t, g, gather.getDimAttr()), op);
+                }
+                else if (auto slice = dyn_cast<nova::TpSliceOp>(op))
+                {
+                    give(slice.getTensor(), b.create<nova::TpAllGatherOp>(loc, t, g, slice.getDimAttr()), op);
                 }
             }
             if (stopped) return failure();

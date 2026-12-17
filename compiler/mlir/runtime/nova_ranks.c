@@ -22,6 +22,7 @@
 // are kept as shares (nova_shard_weight), and gathered whole before each use (nova_gather_weight), into a new tensor
 // the program frees after the use.
 #include <pthread.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -41,6 +42,7 @@ typedef enum
     GRAD_SHARES,    // a bucket's gradients, reduce-scattered: each rank its shares (stages 1 and 2)
     WEIGHTS,        // a bucket of weights, each rank's shares all-gathered (after a sharded optimizer step)
     GATHER,         // stage 3: a compact weight's shares all-gathered into a new tensor (data)
+    BLOCKS,         // tensor parallelism: N equal blocks of data, each rank's own one in place, all-gathered 
 } Kind;
 
 // One collective over the ranks
@@ -198,6 +200,11 @@ static void run_job(int r, Job* job)
         NovaTensor* t = job->tensors[0];
         for (int q = 0; q <= N; q++) at[q] = q < N ? share(t, q).offset : (size_t)t->size;
         memcpy(job->data + at[r], t->data, (at[r + 1] - at[r]) * sizeof(double));
+        ring(NOVA_DIST_ALL_GATHER, r, job->data, at);
+    }
+    else if (job->kind == BLOCKS)
+    {
+        for (int q = 0; q <= N; q++) at[q] = (size_t)q * (job->n / (size_t)N);
         ring(NOVA_DIST_ALL_GATHER, r, job->data, at);
     }
     else  // WEIGHTS: each rank's shares to every rank
@@ -432,4 +439,89 @@ NovaTensor* nova_gather_weight(int32_t line, NovaTensor* t)
     enqueue(job);
     nova_grads_wait();
     return whole;
+}
+
+// ─── Tensor parallelism (docs/DISTRIBUTED.md, P4) ───────────────────────────
+// A 2-D tensor split along dim over the N ranks is N equal blocks: rank r holds rows (dim 0) or columns (dim 1)
+// r * b to (r + 1) * b - 1. Sizes that do not split evenly are an error here.
+
+NovaTensor* nova_copy(int32_t line, const NovaTensor* t);
+
+static void need_blocks(int32_t line, const NovaTensor* t, int64_t whole, const char* what)
+{
+    char message[200];
+    if (t->rank != 2)
+    {
+        snprintf(message, sizeof message, "%s: tensor parallelism splits matrices, and this tensor has rank %d", what,
+                 t->rank);
+        nova_fail(line, "R0003", message);
+    }
+    if (whole % rank_count != 0)
+    {
+        snprintf(message, sizeof message, "%s: %lld do not split evenly over %d ranks", what, (long long)whole, 
+                 rank_count);
+        nova_fail(line, "R0003", message);
+    }
+}
+
+// This rank's block of t along dim; outside ranks, a copy
+NovaTensor* nova_tp_slice(int32_t line, NovaTensor* t, int64_t dim)
+{
+    if (!me) return nova_copy(line, t);
+    need_blocks(line, t, t->rank == 2 ? t->shape[dim] : 0, "shard");
+    int64_t rows = t->shape[0], cols = t->shape[1], r = me->id;
+    if (dim == 0)
+    {
+        int64_t b = rows / rank_count;
+        NovaTensor* out = nova_zeros(line, 2, b, cols, 0, 0, 0, 0);
+        memcpy(out->data, t->data + r * b * cols, (size_t)(b * cols) * sizeof(double));
+        return out;
+    }
+    int64_t b = cols / rank_count;
+    NovaTensor* out = nova_zeros(line, 2, rows, b, 0, 0, 0, 0);
+    for (int64_t i = 0; i < rows; i++) memcpy(out->data + i * b, t->data + i * cols + r * b, (size_t)b * sizeof(double));
+    return out;
+}
+
+// A partial tensor made whole: a new tensor, the sum of every rank's t
+NovaTensor* nova_tp_all_reduce(int32_t line, NovaTensor* t)
+{
+    NovaTensor* out = nova_copy(line, t);
+    if (me) nova_all_reduce(line, out);
+    return out;
+}
+
+// A split tensor made whole: a new tensor, every rank's block of t along dim, joined
+NovaTensor* nova_tp_all_gather(int32_t line, NovaTensor* t, int64_t dim)
+{
+    if (!me) return nova_copy(line, t);
+    need_blocks(line, t, 0, "gather");
+    int N = rank_count;
+    int64_t rows = t->shape[0], cols = t->shape[1], block = rows * cols;
+    NovaTensor* out = dim == 0 ? nova_zeros(line, 2, rows * N, cols, 0, 0, 0, 0)
+                               : nova_zeros(line, 2, rows, cols * N, 0, 0, 0, 0);
+    double* flat = (double*)malloc((size_t)(block * N ? block * N : 1) * sizeof(double));
+    memcpy(flat + me->id * block, t->data, (size_t)block * sizeof(double));
+    Job* job = (Job*)calloc(1, sizeof(Job));
+    job->kind = BLOCKS;
+    job->data = flat;
+    job->n = (size_t)(block * N);
+    enqueue(job);
+    nova_grads_wait();
+    if (dim == 0)
+    {
+        memcpy(out->data, flat, (size_t)(block * N) * sizeof(double));
+    }
+    else // rank q's columns of row i go to columns q * cols to (q + 1) * cols - 1
+    {
+        for (int q = 0; q < N; q++)
+        {
+            for (int64_t i = 0; i < rows; i++)
+            {
+                memcpy(out->data + i * cols * N + q * cols, flat + q * block + i * cols, (size_t)cols * sizeof(double));
+            }
+        }
+    }
+    free(flat);
+    return out;
 }

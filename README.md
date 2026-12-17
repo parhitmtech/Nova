@@ -662,6 +662,13 @@ memory budgets that choose ZeRO-style sharding, tensor parallelism as a compiler
   is gathered just before each op that reads it and freed just after, ZeRO-3's schedule falling out of SSA and
   reference counting. On 4 ranks the measured peaks equal the predicted ones (40,840 bytes per rank, then 34,312,
   31,048 and 27,784), with one rank's weights to the last digit.
+- **P4a is done.** `--tensor-parallel=N` gives each rank a block of the weights. A pass on the `nova` dialect works
+  out every value's layout (whole, split, or a partial sum), puts in the collectives where layouts disagree, and
+  chooses between splitting a weight and gathering an activation by the bytes each moves. Given the first layer split
+  by columns it splits the second by rows, Megatron-LM's split; given no annotation at all, it tries each weight's
+  split and finds the same one. Autodiff treats the collectives as each other's adjoints, so the weight gradients need
+  no communication. On 2, 4 and 8 ranks, one rank's weights to the last digit. Next, P4b: NovaLM's decoder split
+  across GPUs.
 
 **Next.** A Triton backend for a simulated AI accelerator (E).
 

@@ -714,6 +714,14 @@ NovaTensor* nova_transpose(int32_t line, const NovaTensor* a)
 
 // ─── Rows ───────────────────────────────────────────────────────────────────
 
+// A copy of t: Nova's shard(t, dim) without --tensor-parallel, where one rank holds the whole (docs/DISTRIBUTED.md, P4)
+NovaTensor* nova_copy(int32_t line, const NovaTensor* t)
+{
+    NovaTensor* c = allocate_like(line, t);
+    memcpy(c->data, t->data, (size_t)t->size * sizeof(double));
+    return c;
+}
+
 // Nova's tensor_slice_rows(a, start, end): a copy of rows start to end - 1 of a matrix. The interpreter reads past the
 // end of rows that are not there; here that is an error (R0002), as an index out of range is.
 NovaTensor* nova_slice_rows(int32_t line, const NovaTensor* a, int64_t start, int64_t end)

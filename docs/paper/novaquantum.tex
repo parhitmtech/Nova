@@ -422,6 +422,17 @@ reads it, in the forward and the backward pass, and the reference counting that 
 its one use. ZeRO-3's gather-and-free schedule thus follows from SSA and reference counting, with no scheduler. The
 weight's own gradient $a^\top g$ reads only its shape, so it gets no gather.
 
+\paragraph{Tensor parallelism.} Under \texttt{--tensor-parallel=N} each rank holds blocks of the weights. As in
+GSPMD~\cite{gspmd}, every value is whole, split along a dimension, or partial (the whole is the ranks' sum), and a
+pass on the \texttt{nova} dialect, before autodiff, propagates layouts through the program and inserts an all-gather
+or an all-reduce where an operation needs a whole tensor. Where a column-split activation meets an unsplit weight, a
+cost model compares splitting the weight by rows (an all-reduce of the product) with gathering the activation, by
+bytes moved; given the first layer split by columns, it splits the second by rows, the split Megatron-LM~\cite{megatron}
+writes by hand. With no annotation at all, the pass tries each weight's row and column split, propagates each, and
+keeps the plan leaving each rank the least of the weights, then the fewest bytes moved; on the test network it finds
+the same split. Autodiff differentiates through the collectives, which are each other's adjoints (an all-reduce's
+gradient is its result's; an all-gather's, the rank's block of it), so the weight gradients need no communication.
+
 % ===============================================================================================================
 \section{Experimental Procedure}
 \label{sec:method}
@@ -707,6 +718,10 @@ bucket size, the losses and weights of one rank on the whole batch to the last d
 ranks under ThreadSanitizer, which found the one race of the first version: every rank set the program's file name
 at the start of its \texttt{main}.
 
+\paragraph{Tensor parallelism.} Training a two-layer network with a bias and Adam, its first weight split by columns,
+gives one rank's weights to the last digit at 2, 4 and 8 ranks, with each rank's peak falling from 93{,}448 bytes to
+51{,}336, 30{,}280 and 19{,}752; the compiler's own choice of split gives the same numbers and memory.
+
 \paragraph{Sharding.} Table~\ref{tab:zero} gives each rank's peak for Adam training on 4 ranks. Every stage gives one
 rank's weights to the last digit, and every measured peak equals the predicted one; given a budget of 36\,000,
 32\,000 or 30\,000 bytes per rank, the compiler chooses stage 1, 2 or 3, and below every stage it takes the stage that
@@ -866,6 +881,12 @@ VLDB Endowment}, 13(12):3005--3018, 2020.
 \bibitem{zero} S.~Rajbhandari, J.~Rasley, O.~Ruwase, and Y.~He. ZeRO: Memory optimizations toward training trillion
 parameter models. In \emph{Proc.\ International Conference for High Performance Computing, Networking, Storage and
 Analysis (SC)}, 2020.
+
+\bibitem{gspmd} Y.~Xu et al. GSPMD: General and scalable parallelization for ML computation graphs. arXiv:2105.04663,
+2021.
+
+\bibitem{megatron} M.~Shoeybi, M.~Patwary, R.~Puri, P.~LeGresley, J.~Casper, and B.~Catanzaro. Megatron-LM: Training
+multi-billion parameter language models using model parallelism. arXiv:1909.08053, 2019.
 
 \bibitem{smollm2} L.~B.~Allal et al. SmolLM2: When Smol goes big, data-centric training of a small language model.
 arXiv:2502.02737, 2025.

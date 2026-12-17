@@ -579,6 +579,17 @@ InstructionNode* exec_tensor_call(InstructionNode* pc)
                     res = adam_step(mem[a[0]], getScalar(1));
                     break;
                 }
+                case TEN_SHARD:  // one process is one rank: the whole tensor, a copy (docs/DISTRIBUTED.md, P4)
+                {
+                    if (!tensor_is_live(mem[a[0]]))
+                    {
+                        runtime_failure(DiagCode::UseAfterFree, pc->line_no, "shard on a tensor that is not set or was freed");
+                    }
+                    int copy = alloc_tensor_like(mem[a[0]]);
+                    tensor_heap[copy].data = tensor_heap[mem[a[0]]].data;
+                    res = copy;
+                    break;
+                }
                 case TEN_RANK:
                 case TEN_DIM:
                 {

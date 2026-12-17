@@ -1594,6 +1594,17 @@ llvm::SmallVector<mlir::Value> Lowerer::builtin(uint32_t n, llvm::StringRef name
     if (name == "tanh_t") return {builder.create<nova::TanhOp>(loc(n), type, vals[0])};
     if (name == "tensor_sum_rows") return {builder.create<nova::SumRowsOp>(loc(n), type, vals[0])};
     if (name == "mse_loss") return {builder.create<nova::MseLossOp>(loc(n), type, vals[0], vals[1])};
+    if (name == "shard")  // shard(t, dim): a copy of t, split along dim over the ranks under --tensor-parallel (P4)
+    {
+        auto dim = vals[1].getDefiningOp<mlir::arith::ConstantOp>();
+        auto value = dim ? llvm::dyn_cast<mlir::IntegerAttr>(dim.getValue()) : mlir::IntegerAttr();
+        if (!value || value.getInt() < 0 || value.getInt() > 1)
+        {
+            fail(n, "a shard whose dimension is not the number 0 (rows) or 1 (columns)");
+            return {};
+        }
+        return {builder.create<nova::ShardHintOp>(loc(n), type, vals[0], builder.getI64IntegerAttr(value.getInt()))};
+    }
     if (name == "tensor_slice_rows")  // tensor_slice_rows(t, start, end): rows start to end - 1
     {
         mlir::Value start = to_index(args[1], vals[1]), end = to_index(args[2], vals[2]);

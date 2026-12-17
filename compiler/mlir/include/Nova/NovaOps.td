@@ -344,6 +344,37 @@ def Nova_GatherWeightOp : Nova_Op<"gather_weight", [AllTypesMatch<["tensor", "re
     let assemblyFormat = "$tensor attr-dict `:` qualified(type($result))";
 }
 
+// ─────────────────────────────────────────────────────────────────────────────
+// Tensor parallelism (docs/DISTRIBUTED.md, P4). Under --tensor-parallel=N each rank holds a block of some tensors: a 
+// tensor is whole on every rank (replicated), split along a dimension (rank r has block r), or partial (the whole is 
+// the sum of the ranks' tensors). --nova-tensor-parallel works out each value's layout and puts in the ops below.
+//   %l = nova.shard_hint %t {dim}         Nova's shard(t, dim): a copy of t, which --tensor-parallel splits along 
+//                                         dim; on one rank a copy 
+//   %l = nova.tp_slice %t {dim}           this rank's block of t along dim (no communication)
+//   %r = nova.tp_all_reduce %p            a partial tensor made whole: the sum over the ranks, a new tensor 
+//   %r = nova.tp_all_gather %s {dim}      a split tensor made whole: the ranks' blocks along dim, joined
+// The gradient of an all-reduce is its result's gradient, whole on every rank; of an all-gather, this rank's block of 
+// it. All four make a new tensor.
+// ─────────────────────────────────────────────────────────────────────────────
+
+class Nova_DimOp<string mnemonic, string what> : Nova_Op<mnemonic, [AllTypesMatch<["tensor", "result"]>, CanFail]> {
+    let summary = what;
+    let arguments = (ins Arg<Nova_TensorType, "", [MemRead]>:$tensor, I64Attr:$dim);
+    let results = (outs Res<Nova_TensorType, "a new tensor", [MemAlloc]>:$result);
+    let assemblyFormat = "$tensor attr-dict `:` qualified(type($result))";
+}
+
+def Nova_ShardHintOp : Nova_DimOp<"shard_hint", "a tensor to be split along a dimension over the ranks">;
+def Nova_TpSliceOp : Nova_DimOp<"tp_slice", "this rank's block of a tensor along a dimension">;
+def Nova_TpAllGatherOp : Nova_DimOp<"tp_all_gather", "the ranks' blocks along a dimension, joined">;
+
+def Nova_TpAllReduceOp : Nova_Op<"tp_all_reduce", [AllTypesMatch<["tensor", "result"]>, CanFail]> {
+    let summary = "the sum over the ranks of a partial tensor";
+    let arguments = (ins Arg<Nova_TensorType, "", [MemRead]>:$tensor);
+    let results = (outs Res<Nova_TensorType, "a new tensor", [MemAlloc]>:$result);
+    let assemblyFormat = "$tensor attr-dict `:` qualified(type($result))";
+}
+
 // nova.adam_step %w, %lr   (Nova's adam_step(w, lr): an Adam step in place, PyTorch's defaults, then the gradient is 
 // zero). Its two moments, each of w's size, are made at its first step and kept with w: the optimizer state ZeRO 
 // shards first (docs/DISTRIBUTED.md, P3).
