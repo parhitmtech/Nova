@@ -5,8 +5,9 @@
 # generating on its own (the same tokens, and each one's rate). SmolLM2-135M's 9 query heads on 3 KV heads split over
 # 3 GPUs. From this directory on SOL:
 #   sbatch run_tp_sol.sh PATH/smollm2-135m.nvw
-# NovaLM's tool is built here with cargo (Rust: `module load rust`, or rustup in your home); cargo rebuilds only what
-# changed. The output lands in nova-tp-<job id>.out here.
+# NovaLM's tool is built here by cargo, 1.85 or newer (NovaLM is Rust 2024; SOL's own module is older): the one in
+# /scratch/$USER/cargo, else rustup's in your home, else the first on PATH. NOVALM=PATH uses a tool already built. The
+# output lands in nova-tp-<job id>.out here.
 #SBATCH --job-name=nova-tp
 #SBATCH --partition=public
 #SBATCH --qos=public
@@ -20,9 +21,19 @@ set -e
 cd "${SLURM_SUBMIT_DIR:-.}"
 MODEL=${1:?give a NovaLM weights file: sbatch run_tp_sol.sh PATH/smollm2-135m.nvw}
 source ./python_env.sh
-command -v cargo >/dev/null || module load rust 2>/dev/null || source "$HOME/.cargo/env"
-cargo build --release --manifest-path ../../third_party/NovaLM/Cargo.toml --bin novalm
-NOVALM=../../third_party/NovaLM/target/release/novalm
+if [ -z "$NOVALM" ]; then
+    if [ -x "/scratch/$USER/cargo/bin/cargo" ]; then
+        export RUSTUP_HOME="/scratch/$USER/rustup" CARGO_HOME="/scratch/$USER/cargo" PATH="/scratch/$USER/cargo/bin:$PATH"
+    elif [ -x "$HOME/.cargo/bin/cargo" ]; then
+        export PATH="$HOME/.cargo/bin:$PATH"
+    fi
+    cargo --version
+    # on the node's own disk: home has little room, and cargo's renames fail on /scratch
+    export CARGO_TARGET_DIR="/tmp/$USER-novalm-$SLURM_JOB_ID"
+    trap 'rm -rf "$CARGO_TARGET_DIR"' EXIT
+    cargo build --release --manifest-path ../../third_party/NovaLM/Cargo.toml --bin novalm
+    NOVALM="$CARGO_TARGET_DIR/release/novalm"
+fi
 echo "== The node: $(hostname)"
 nvidia-smi topo -m | head -5
 mkdir -p tp-cubins
