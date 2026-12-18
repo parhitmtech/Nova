@@ -1,0 +1,15 @@
+# @memory(amount unit) before a def: the function's budget, which nova-compile checks. The interpreter runs the
+# function as if it were not there.
+
+@memory(1 MiB)
+def total(Tensor t) -> double:
+    Tensor u = t * 2.0
+    return u[0, 0] + u[1, 1]
+
+@memory(64)
+def twice(int n) -> int:
+    return 2 * n
+
+ignite:
+    print(total(ones(2, 2)))
+    print(twice(21))

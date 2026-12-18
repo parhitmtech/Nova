@@ -1,0 +1,23 @@
+# RUN: nova-compile %S/../../../../examples/kernels/attention.nova --emit=ttir --kernel=attention -o %t.ttir && FileCheck %s < %t.ttir
+#
+# FlashAttention's forward pass written in Nova (examples/kernels/attention.nova; docs/KERNELS.md, D3) as Triton IR:
+# the online softmax's reductions as tt.reduce (max, then sum), its exponentials as math.exp, the masked keys by
+# arith.select, the running maximum by arith.maxnumf, and the loop over keys carrying m, l and the accumulator.
+
+# CHECK: tt.func public @attention(
+# CHECK: scf.for %{{.*}} iter_args({{.*}}) -> (tensor<64xf32>, tensor<64x64xf32>, tensor<64xf32>) : i32 {
+# CHECK: %[[S:.*]] = tt.dot
+# CHECK: arith.select %{{.*}}, %{{.*}}, %{{.*}} : tensor<64x64xi1>, tensor<64x64xf32>
+# CHECK: "tt.reduce"(%{{.*}}) <{axis = 1 : i32}> ({
+# CHECK: arith.maxnumf %{{.*}}, %{{.*}} : f32
+# CHECK-NEXT: tt.reduce.return
+# CHECK: }) : (tensor<64x64xf32>) -> tensor<64xf32>
+# CHECK: arith.maxnumf %{{.*}}, %{{.*}} : tensor<64xf32>
+# CHECK: math.exp %{{.*}} : tensor<64x64xf32>
+# CHECK: math.exp %{{.*}} : tensor<64xf32>
+# CHECK: "tt.reduce"
+# CHECK: arith.addf %{{.*}}, %{{.*}} : f32
+# CHECK: tt.dot
+# CHECK: scf.yield
+# CHECK: arith.divf %{{.*}}, %{{.*}} : tensor<64x64xf32>
+# CHECK: tt.store

@@ -1,0 +1,16 @@
+# RUN: nova-compile %s -o %t.exe
+# RUN: not %t.exe 2>&1 | FileCheck %s
+# difftest: skip (the interpreter reads past the smaller tensor here)
+#
+# mse_loss needs as many elements in the prediction as in the target (the interpreter reads past the end of a smaller
+# target): otherwise a runtime error, not a number from memory beyond the tensor
+
+# CHECK: 0.000000
+# CHECK-NEXT: mse-size.nova:[[@LINE+6]]: runtime error[R0003]: mse_loss needs tensors of the same size (got 6 and 4 elements)
+ignite:
+    Tensor a = ones(2, 3)
+    Tensor b = ones(3, 2)
+    print(mse_loss(a, b)[0, 0])
+    Tensor c = ones(2, 2)
+    Tensor m = mse_loss(a, c)
+    print(m)

@@ -1,0 +1,29 @@
+# NovaLM from Nova, on a tiny random model (lm_write_tiny): generation is the same each time, an embedding is one
+# row of unit length, retrieval through NovaDB finds a text's own embedding first, and a budget's tokens follow from
+# the model's sizes
+ignite:
+    lm_write_tiny("lm_tiny.nvw", 1)
+    int lm = lm_open("lm_tiny.nvw")
+    string a = lm_generate(lm, "the cat sat on the mat", 12)
+    string b = lm_generate(lm, "the cat sat on the mat", 12)
+    print(a == b)
+    print(lm_tokens(lm, "the cat sat"))
+
+    Tensor e = lm_embed(lm, "hello there")
+    print(tensor_rows(e), tensor_cols(e))
+    double norm = tensor_sum(e * e)
+    print(norm > 0.9999, norm < 1.0001)
+
+    # three texts in a vector database; each one's embedding finds itself first
+    int db = vdb_flat(32, "cosine")
+    int first = vdb_add(db, lm_embed(lm, "the cat sat on the mat"))
+    int second = vdb_add(db, lm_embed(lm, "rain falls on the hills"))
+    int third = vdb_add(db, lm_embed(lm, "numbers: 1, 2, 3"))
+    Tensor hits = vdb_search(db, lm_embed(lm, "rain falls on the hills"), 3)
+    print(hits[0, 0], tensor_rows(hits))
+
+    # 1 MB beside the weights: keys and values of 256 bytes a token, in blocks of 16
+    int tokens = lm_budget_tokens(lm, 1000000)
+    print(tokens)
+    vdb_free(db)
+    lm_free(lm)

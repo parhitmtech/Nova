@@ -2,8 +2,8 @@
 # RUN: nova-lower %s | nova-opt --canonicalize | FileCheck %s --check-prefix=FOLD
 #
 # Tensors: a Tensor is !nova.tensor<f64>, zeros is nova.zeros (its sizes cast to index), @ and matmul are
-# nova.matmul, and print and tensor_print are nova.print. A tensor passes through calls, if and loops as any value
-# does; one not assigned yet is ub.poison.
+# nova.matmul, .T and tensor_T are nova.transpose, and print and tensor_print are nova.print. A tensor passes through
+# calls, if and loops as any value does; one not assigned yet is ub.poison.
 
 # CHECK-LABEL: func.func @mm(%arg0: !nova.tensor<f64>, %arg1: !nova.tensor<f64>) -> !nova.tensor<f64>
 # CHECK: ub.poison : !nova.tensor<f64>
@@ -15,6 +15,23 @@
 # FOLD-NEXT: return %[[P]]
 def mm(Tensor a, Tensor b) -> Tensor:
     return a @ b
+
+# tensor_T(t) and t.T are nova.transpose
+# CHECK-LABEL: func.func @transposes
+# CHECK: %[[T:.*]] = nova.transpose %arg0 : !nova.tensor<f64>
+# CHECK: nova.transpose %[[T]] : !nova.tensor<f64>
+def transposes(Tensor a) -> Tensor:
+    return tensor_T(a.T)
+
+# relu, sigmoid, tanh_t, tensor_sum_rows and mse_loss are ops of their own
+# CHECK-LABEL: func.func @activations
+# CHECK: %[[R:.*]] = nova.relu %arg0
+# CHECK: %[[S:.*]] = nova.sigmoid %[[R]]
+# CHECK: %[[T:.*]] = nova.tanh %[[S]]
+# CHECK: %[[U:.*]] = nova.sum_rows %[[T]]
+# CHECK: nova.mse_loss %[[U]], %arg1
+def activations(Tensor a, Tensor b) -> Tensor:
+    return mse_loss(tensor_sum_rows(tanh_t(sigmoid(relu(a)))), b)
 
 # CHECK-LABEL: func.func @main()
 # FOLD-LABEL: func.func @main()

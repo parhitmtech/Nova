@@ -1,0 +1,15 @@
+# Vector addition as a GPU kernel (docs/KERNELS.md): each program adds one block of 1024 elements.
+#   nova-compile examples/kernels/add.nova --emit=ttir -o add.ttir     Triton IR, which Triton compiles to PTX
+#   compiler/kernels/nova/run_kernel.py add.ttir add                   on SOL: launched on a GPU, checked against PyTorch
+
+@kernel
+def add(Tensor x, Tensor y, Tensor out, int n):
+    int pid = tile.program_id(0)
+    Block<int> offsets = pid * 1024 + tile.arange(0, 1024)
+    Block<bool> inside = offsets < n
+    Block<float> a = tile.load(x, offsets, inside)
+    Block<float> b = tile.load(y, offsets, inside)
+    tile.store(out, offsets, a + b, inside)
+
+ignite:
+    print("add is a kernel: compile it with nova-compile --emit=ttir")

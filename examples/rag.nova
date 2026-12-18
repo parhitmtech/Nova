@@ -1,0 +1,34 @@
+# Retrieval-augmented generation in Nova: passages embedded with a language model (NovaLM), stored in a vector database
+# (NovaDB), the nearest retrieved for a question, and the model asked to continue with it in front.
+#
+# The model: a Nova weights file, made from SmolLM2-135M (any Llama-architecture model works):
+#   novalm fetch HuggingFaceTB/SmolLM2-135M models/SmolLM2-135M
+#   novalm convert models/SmolLM2-135M smollm2-135m.nvw
+# then: nova examples/rag.nova
+#
+# lm_embed is the mean of the model's final hidden states, a simple embedding: enough to tell a few passages on
+# different subjects apart, not a trained retrieval model.
+ignite:
+    int lm = lm_open("smollm2-135m.nvw")
+    int db = vdb_flat(576, "cosine")
+
+    vector<string> passages = vector<string>()
+    passages.push("The Eiffel Tower is in Paris. It was finished in 1889 and is 330 metres tall.")
+    passages.push("Photosynthesis lets plants turn sunlight, water and carbon dioxide into sugar and oxygen.")
+    passages.push("The Rust programming language checks memory safety at compile time, without a garbage collector.")
+    passages.push("Mount Everest, at 8849 metres, is the highest mountain above sea level, in the Himalayas.")
+    for (int i = 0; i < passages.size(); i += 1):
+        int id = vdb_add(db, lm_embed(lm, passages[i]))
+
+    string question = "How tall is the Eiffel Tower?"
+    Tensor hits = vdb_search(db, lm_embed(lm, question), 1)
+    int best = int(hits[0, 0])
+    print("retrieved:", passages[best])
+
+    string prompt = passages[best] + "\nQuestion: " + question + "\nAnswer:"
+    print("answer:" + lm_generate(lm, prompt, 24))
+
+    # the memory: what a 1 GiB budget leaves for keys and values beside the weights
+    print("a 1 GiB budget holds", lm_budget_tokens(lm, 1073741824), "tokens of keys and values")
+    vdb_free(db)
+    lm_free(lm)

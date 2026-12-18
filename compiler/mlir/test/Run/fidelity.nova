@@ -1,0 +1,45 @@
+# RUN: not nova-compile %s -o %t.exe 2>&1 | FileCheck %s
+# RUN: not nova-compile %s --machine=%S/../../machines/example-zoned.json --hardware --qnova-stats -o %t.exe 2>&1 | FileCheck %s --check-prefix=STATS
+# RUN: not nova-compile %s --fidelity-budget=1.5 -o %t.exe 2>&1 | FileCheck %s --check-prefix=RANGE
+#
+# A function's fidelity budget (docs/QUANTUM_MACHINE.md, QM4): its circuit's estimated fidelity on the machine, as
+# compiled for it, at least @fidelity(p), or an error at the function naming where the fidelity goes, the largest
+# losses first. Whatever the compile is for: here a program built to run its circuits as written.
+
+# CHECK-NOT: 'pair'
+# CHECK: fidelity.nova:[[@LINE+18]]:{{.*}} error: 'ghz' has an estimated fidelity of 0.{{[0-9]+}} on the machine 'default', under its budget of 0.95
+# CHECK: note: 6 atoms measured at 0.99 each
+# CHECK: note: 5 cz at 0.995 each
+# CHECK-NOT: 'pair'
+# On the zoned machine the atoms travel to the entangling zone and back: 11 moves, and more time
+# STATS-DAG: atom-fidelity @pair: 0.{{[0-9]+}} (
+# STATS-DAG: error: 'ghz' has an estimated fidelity of 0.{{[0-9]+}} on the machine 'example-zoned', under its budget of 0.95
+# STATS-DAG: note: 11 atoms moved at 0.999 each
+# RANGE: error: --fidelity-budget takes a fidelity between 0 and 1, such as 0.9
+@fidelity(0.9)
+def pair():
+    qubit a = qpu.alloc()
+    qubit b = qpu.alloc()
+    qpu.h(a)
+    qpu.cx(a, b)
+    qpu.probs(a, b)
+
+@fidelity(0.95)
+def ghz():
+    qubit a = qpu.alloc()
+    qubit b = qpu.alloc()
+    qubit c = qpu.alloc()
+    qubit d = qpu.alloc()
+    qubit e = qpu.alloc()
+    qubit f = qpu.alloc()
+    qpu.h(a)
+    qpu.cx(a, b)
+    qpu.cx(b, c)
+    qpu.cx(c, d)
+    qpu.cx(d, e)
+    qpu.cx(e, f)
+    qpu.probs(a, b, c, d, e, f)
+
+ignite:
+    pair()
+    ghz()

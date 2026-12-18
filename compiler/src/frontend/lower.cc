@@ -33,6 +33,7 @@ extern const map<string, TensorOp> TENSOR_OP_MAP;     // the tensor built-ins, a
 extern const set<TensorOp> TENSOR_VOID_OPS;           // (builtins.cc)
 extern const set<TensorOp> TENSOR_DOUBLE_OPS;
 extern const set<TensorOp> TENSOR_INT_OPS;
+extern const set<TensorOp> TENSOR_STRING_OPS;
 
 namespace
 {
@@ -692,7 +693,10 @@ namespace
         uint32_t ignite = NoNode;
         for (uint32_t n : tree.children(tree.root()))
         {
-            if (tree.kind(n) == NodeKind::FunctionDecl && !generic(tree, in, n)) lower_function(n);
+            bool kernel = false;  // a @kernel is the GPU's (docs/KERNELS.md), not the interpreter's
+            if (tree.kind(n) == NodeKind::FunctionDecl)
+                for (uint32_t k : tree.children(n)) kernel |= tree.kind(k) == NodeKind::Kernel;
+            if (tree.kind(n) == NodeKind::FunctionDecl && !generic(tree, in, n) && !kernel) lower_function(n);
             else if (tree.kind(n) == NodeKind::Ignite) ignite = n;
             else if (tree.kind(n) == NodeKind::ClassDecl)
             {
@@ -1716,7 +1720,8 @@ namespace
     int Lowerer::tensor_op(TensorOp op, const vector<int>& args, const vector<VarType>& types, int line)
     {
         bool isVoid = TENSOR_VOID_OPS.count(op), isDouble = TENSOR_DOUBLE_OPS.count(op), isInt = TENSOR_INT_OPS.count(op);
-        int result = isVoid ? -1 : new_slot(isDouble ? TYPE_DOUBLE : isInt ? TYPE_INT : TYPE_TENSOR);
+        bool isString = TENSOR_STRING_OPS.count(op);
+        int result = isVoid ? -1 : new_slot(isDouble ? TYPE_DOUBLE : isInt ? TYPE_INT : isString ? TYPE_STRING : TYPE_TENSOR);
         tensor_call(op, args, types, result, line);
         return isVoid ? alloc_slot() : result;
     }
@@ -2296,10 +2301,20 @@ namespace
 }  // namespace
 
 // Each definition's nodes; a generic function's or class's in each of its copies, with the copy's types
+// A @kernel runs on a GPU, compiled by nova-compile to Triton IR (docs/KERNELS.md): the interpreter leaves it out
+static bool is_kernel(const ParseTree& tree, uint32_t d)
+{
+    if (tree.kind(d) != NodeKind::FunctionDecl) return false;
+    for (uint32_t k : tree.children(d))
+        if (tree.kind(k) == NodeKind::Kernel) return true;
+    return false;
+}
+
 uint32_t unlowered(const ParseTree& tree, const CheckResult& checked)
 {
     for (uint32_t d : tree.children(tree.root()))
     {
+        if (is_kernel(tree, d)) continue;
         for (uint32_t c : copies_of(tree, checked, d))
         {
             for (uint32_t n = d + 1 - tree.nodes[d].size; n <= d; n++)

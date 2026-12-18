@@ -31,6 +31,8 @@
 #include "runtime.h"
 #include "tensor_ops.h"
 #include "interp_internal.h"
+#include "vdb.h"
+#include "lm.h"
 
 using namespace std;
 
@@ -448,6 +450,92 @@ InstructionNode* exec_tensor_call(InstructionNode* pc)
                     }
                     break;
                 }
+                // NovaDB (vdb.cc): a string argument is its index in strMem; a number may be any number type
+                case TEN_VDB_FLAT:
+                case TEN_VDB_HNSW:
+                    res = vdb_new(tc.op == TEN_VDB_HNSW, (int)getScalar(0), strMem[mem[a[1]]], pc->line_no);
+                    break;
+                case TEN_VDB_OPEN:
+                case TEN_VDB_LOAD:
+                    res = vdb_open(strMem[mem[a[0]]], tc.op == TEN_VDB_LOAD, pc->line_no);
+                    break;
+                case TEN_VDB_ADD:
+                    res = vdb_add((int)getScalar(0), mem[a[1]], pc->line_no);
+                    break;
+                case TEN_VDB_SEARCH:  // ef 64 unless given (at least k): HNSW's beam while searching
+                {
+                    int k = (int)getScalar(2);
+                    res = vdb_search((int)getScalar(0), mem[a[1]], k, tc.num_args > 3 ? (int)getScalar(3) : std::max(k, 64),
+                                     pc->line_no);
+                    break;
+                }
+                case TEN_VDB_SAVE:
+                    vdb_save((int)getScalar(0), strMem[mem[a[1]]], pc->line_no);
+                    break;
+                case TEN_VDB_LEN:
+                    res = vdb_len((int)getScalar(0), pc->line_no);
+                    break;
+                case TEN_VDB_FREE:
+                    vdb_free((int)getScalar(0), pc->line_no);
+                    break;
+                case TEN_VDB_AUTO:
+                    res = vdb_auto((int)getScalar(0), strMem[mem[a[1]]], getScalar(2), getScalar(3), pc->line_no);
+                    break;
+                case TEN_VDB_BUDGET:
+                    vdb_budget((int)getScalar(0), getScalar(1), pc->line_no);
+                    break;
+                case TEN_VDB_BYTES:
+                {
+                    res = (int)dmem.size();
+                    dmem.push_back(vdb_bytes((int)getScalar(0), pc->line_no));
+                    next_double_available++;
+                    break;
+                }
+                case TEN_VDB_DELETE:
+                    vdb_delete((int)getScalar(0), (int)getScalar(1), pc->line_no);
+                    break;
+                case TEN_VDB_LIVE:
+                    res = vdb_live((int)getScalar(0), pc->line_no);
+                    break;
+                case TEN_VDB_SET_TAG:
+                    vdb_set_tag((int)getScalar(0), (int)getScalar(1), (int)getScalar(2), pc->line_no);
+                    break;
+                case TEN_VDB_SEARCH_TAGGED:
+                {
+                    int k = (int)getScalar(2);
+                    res = vdb_search_tagged((int)getScalar(0), mem[a[1]], k, (int)getScalar(3),
+                                            tc.num_args > 4 ? (int)getScalar(4) : std::max(k, 64), pc->line_no);
+                    break;
+                }
+                case TEN_VDB_QUANTIZE:
+                    vdb_quantize((int)getScalar(0), pc->line_no);
+                    break;
+                // NovaLM (lm.cc): a string result is its index in strMem
+                case TEN_LM_OPEN:
+                    res = lm_open(strMem[mem[a[0]]], pc->line_no);
+                    break;
+                case TEN_LM_GENERATE:
+                {
+                    std::string text = lm_generate((int)getScalar(0), strMem[mem[a[1]]], (int)getScalar(2), pc->line_no);
+                    res = (int)strMem.size();
+                    strMem.push_back(text);
+                    break;
+                }
+                case TEN_LM_EMBED:
+                    res = lm_embed((int)getScalar(0), strMem[mem[a[1]]], pc->line_no);
+                    break;
+                case TEN_LM_TOKENS:
+                    res = lm_tokens((int)getScalar(0), strMem[mem[a[1]]], pc->line_no);
+                    break;
+                case TEN_LM_BUDGET:
+                    res = lm_budget_tokens((int)getScalar(0), getScalar(1), pc->line_no);
+                    break;
+                case TEN_LM_FREE:
+                    lm_free((int)getScalar(0), pc->line_no);
+                    break;
+                case TEN_LM_TINY:
+                    lm_write_tiny(strMem[mem[a[0]]], (int)getScalar(1), pc->line_no);
+                    break;
                 // progress_bar(total, width) -> handle; progress_update(bar, step, loss); progress_done(bar)
                 case TEN_PROGRESS_BAR:
                     res = ten_progress_bar(mem[a[0]], tc.num_args > 1 ? mem[a[1]] : 40);
@@ -484,6 +572,22 @@ InstructionNode* exec_tensor_call(InstructionNode* pc)
                 case TEN_GRAD_STEP:
                 {
                     res = grad_step(mem[a[0]], getScalar(1));
+                    break;
+                }
+                case TEN_ADAM_STEP:
+                {
+                    res = adam_step(mem[a[0]], getScalar(1));
+                    break;
+                }
+                case TEN_SHARD:  // one process is one rank: the whole tensor, a copy (docs/DISTRIBUTED.md, P4)
+                {
+                    if (!tensor_is_live(mem[a[0]]))
+                    {
+                        runtime_failure(DiagCode::UseAfterFree, pc->line_no, "shard on a tensor that is not set or was freed");
+                    }
+                    int copy = alloc_tensor_like(mem[a[0]]);
+                    tensor_heap[copy].data = tensor_heap[mem[a[0]]].data;
+                    res = copy;
                     break;
                 }
                 case TEN_RANK:
@@ -529,7 +633,7 @@ InstructionNode* exec_tensor_call(InstructionNode* pc)
                 // a tensor handle, int result directly in mem[] as before.
                 switch (tc.op)
                 {
-                    case TEN_SUM: case TEN_MEAN: case TEN_MAX: case TEN_GET:
+                    case TEN_SUM: case TEN_MEAN: case TEN_MAX: case TEN_GET: case TEN_VDB_BYTES:
                     {
                         dmem[tc.result_slot] = dmem[res];
                         break;

@@ -1,0 +1,78 @@
+# RUN: nova-compile %s --run | FileCheck %s
+#
+# Gradients through relu, sigmoid, tanh_t, tensor_sum_rows and mse_loss compiled (--nova-autodiff), and a small
+# network trained with them. The CHECK lines are what the interpreter prints for this file.
+
+# CHECK: relu {{\[\[}}0.0000, 2.0000, 0.5000],
+# CHECK-NEXT:  [2.0000, 0.0000, 4.0000]]
+# CHECK-NEXT: sigmoid {{\[\[}}0.1491, 0.1966, 0.2461],
+# CHECK-NEXT:  [0.1966, 0.2350, 0.1050]]
+# CHECK-NEXT: tanh {{\[\[}}0.5421, 1.2599, 2.8200],
+# CHECK-NEXT:  [1.2599, 2.3593, 0.2120]]
+# CHECK-NEXT: sum_rows {{\[\[}}-3.0000, 2.0000, 0.5000],
+# CHECK-NEXT:  [2.0000, -1.0000, 4.0000]]
+# CHECK-NEXT: -3.000000 4.000000
+# CHECK-NEXT: mse {{\[\[}}-0.5000, 0.3333, 0.0833],
+# CHECK-NEXT:  [0.0000, -0.1667, 0.6667]]
+# CHECK-NEXT: step 0 0.723093
+# CHECK-NEXT: step 1 0.629994
+# CHECK-NEXT: step 2 0.540563
+# CHECK-NEXT: step 3 0.518032
+# CHECK-NEXT: step 4 0.509890
+# CHECK-NEXT: {{\[\[}}0.9946],
+# CHECK-NEXT:  [0.3284],
+# CHECK-NEXT:  [0.9639],
+# CHECK-NEXT:  [0.4925]]
+
+ignite:
+    # each activation on its own, and a sum of rows
+    Tensor x = ones(2, 3)
+    x[0, 0] = -1.5
+    x[0, 2] = 0.25
+    x[1, 1] = -0.5
+    x[1, 2] = 2.0
+    requires_grad(x)
+    backward(relu(x) * x)
+    print("relu", tensor_grad(x))
+    zero_grad(x)
+    backward(sigmoid(x))
+    print("sigmoid", tensor_grad(x))
+    zero_grad(x)
+    backward(tanh_t(x) * 3.0)
+    print("tanh", tensor_grad(x))
+    zero_grad(x)
+    backward(tensor_sum_rows(x * x))
+    print("sum_rows", tensor_grad(x))
+    Tensor gx = tensor_grad(x)
+    print(gx[0, 0], gx[1, 2])
+    # a target marked further on is still a constant here, as in the interpreter: mse_loss gives it no gradient
+    Tensor t = zeros(2, 3)
+    t[1, 0] = 1.0
+    zero_grad(x)
+    backward(mse_loss(x, t))
+    print("mse", tensor_grad(x))
+    requires_grad(t)
+    # a two-layer network, x @ w1 -> relu -> @ w2 -> sigmoid, fitted to y by gradient descent
+    Tensor w1 = ones(3, 4)
+    w1[0, 1] = -0.5
+    w1[1, 2] = 0.75
+    w1[2, 3] = -1.0
+    Tensor w2 = ones(4, 1)
+    w2[1, 0] = -0.25
+    w2[3, 0] = 0.5
+    Tensor y = zeros(2, 1)
+    y[1, 0] = 1.0
+    Tensor inputs = ones(2, 3)
+    inputs[0, 1] = 0.5
+    inputs[1, 0] = -2.0
+    requires_grad(w1)
+    requires_grad(w2)
+    for (int step = 0; step < 5; step += 1):
+        Tensor h = relu(inputs @ w1)
+        Tensor out = sigmoid(h @ w2)
+        Tensor loss = mse_loss(out, y)
+        backward(loss)
+        print("step", step, loss[0, 0])
+        grad_step(w1, 0.5)
+        grad_step(w2, 0.5)
+    print(w2)

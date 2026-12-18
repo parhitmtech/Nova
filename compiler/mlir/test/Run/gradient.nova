@@ -1,0 +1,40 @@
+# RUN: nova-compile %s --run | FileCheck %s
+#
+# Gradients of circuits by the parameter-shift rule (docs/QUANTUM_MACHINE.md, QM5): qpu.gradient(f(x)) is f's
+# derivative in x, from runs of f with one gate's angle shifted by +-pi/2, exact where a finite difference is not.
+
+def energy(double theta) -> double:
+    qubit q = qpu.alloc()
+    qpu.ry(q, theta)
+    return qpu.expect(q)
+
+# x reaches three gates, through arithmetic, and the chain rule adds their parts
+def entangled(double x, double phi) -> double:
+    qubit a = qpu.alloc()
+    qubit b = qpu.alloc()
+    qpu.ry(a, 2.0 * x)
+    qpu.ry(b, phi)
+    qpu.cx(a, b)
+    qpu.rx(b, x / 2.0 + phi)
+    qpu.cp(a, b, -x)
+    qpu.ry(b, 0.3)
+    return qpu.expect(b)
+
+ignite:
+    # <Z> after ry(theta) is cos(theta): its derivative -sin(theta)
+    # CHECK: -0.841471
+    print(qpu.gradient(energy(1.0)))
+    # against a central difference
+    double h = 0.00001
+    # CHECK-NEXT: [[G:-?[0-9]+\.[0-9]+]]
+    # CHECK-NEXT: [[G]]
+    print(qpu.gradient(entangled(0.7, 0.4)))
+    print((entangled(0.7 + h, 0.4) - entangled(0.7 - h, 0.4)) / (2.0 * h))
+    # gradient descent to the ground state, theta = pi, <Z> = -1
+    double theta = 0.5
+    for (int i = 0; i < 60; i += 1):
+        theta = theta - 0.4 * qpu.gradient(energy(theta))
+    # CHECK-NEXT: 3.14159
+    # CHECK-NEXT: -1.000000
+    print(theta)
+    print(energy(theta))

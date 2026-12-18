@@ -1,0 +1,40 @@
+# RUN: nova-compile %s --memory-report -o %t.exe 2>&1 | FileCheck %s --check-prefix=PREDICTED
+# RUN: env NOVA_MEMORY=1 %t.exe 2>&1 | FileCheck %s
+#
+# Tensors shared by variables, picked by an if, carried by a loop and returned by a function are all freed, and only once
+# nothing holds them. The training loop makes 100 tensors but never has more than 4 alive: g, g * 0.1, the old w and the
+# new one.
+
+# The compiler predicts that peak: in train, and in the program that calls it.
+
+# PREDICTED: nova-memory @train
+# PREDICTED: peak: 320000 bytes
+# PREDICTED: nova-memory @main
+# PREDICTED: peak: at most 320000 bytes
+# CHECK-DAG: [0.9000, 0.9000]
+# CHECK-DAG: 0.500000
+# CHECK-DAG: nova-memory: peak 320000 bytes, 0 never freed
+
+def pick(Tensor a, Tensor b, int n) -> Tensor:
+    if (n > 2):
+        return a
+    return b
+
+def train(int steps) -> double:
+    Tensor w = ones(100, 100)
+    Tensor g = ones(100, 100)
+    for (int i = 0; i < steps; i += 1):
+        w = w - g * 0.01
+    return w[0, 0]
+
+ignite:
+    int n = 3
+    Tensor w = ones(1, 2)
+    Tensor g = w * 0.1
+    Tensor q = w
+    for (int i = 0; i < n; i += 1):
+        if (i > 5):
+            q = g
+        w = q - g
+    print(pick(w, q, n))
+    print(train(50))

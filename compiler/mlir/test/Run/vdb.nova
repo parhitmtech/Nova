@@ -1,0 +1,74 @@
+# REQUIRES: novadb
+# RUN: rm -rf %t && mkdir -p %t && cd %t && nova-compile %s --run | FileCheck %s
+#
+# NovaDB in compiled code: the vdb_* built-ins as nova.vdb ops, calls of the runtime's nova_vdb_* functions, which
+# call NovaDB's C interface. The CHECK lines are what the interpreter prints for this file (difftest compares them).
+
+# CHECK: 100
+# CHECK-NEXT: 10.000000 11.000000 9.000000
+# CHECK-NEXT: 10.000000 11.000000 9.000000
+# CHECK-NEXT: 100 101 100
+# CHECK-NEXT: 100.000000
+# CHECK-NEXT: 11.000000 9.000000 100
+# CHECK-NEXT: 11.000000 9.000000
+# CHECK-NEXT: 1
+# CHECK-NEXT: 11.000000
+# CHECK-NEXT: 0 1 42.000000
+# CHECK-NEXT: 0 0
+
+ignite:
+    int db = vdb_hnsw(3, "l2")
+    double x = 0.0
+    for (int i = 0; i < 100; i += 1):
+        Tensor v = zeros(1, 3)
+        v[0, 0] = x
+        v[0, 1] = x * 2.0
+        v[0, 2] = 1.0
+        int id = vdb_add(db, v)
+        vdb_set_tag(db, id, i % 2)
+        x = x + 1.0
+    print(vdb_len(db))
+
+    Tensor q = zeros(1, 3)
+    q[0, 0] = 10.2
+    q[0, 1] = 20.4
+    q[0, 2] = 1.0
+    Tensor hits = vdb_search(db, q, 3)
+    print(hits[0, 0], hits[1, 0], hits[2, 0])
+
+    # saved, opened mapped, and loaded to grow
+    vdb_save(db, "vdb_compiled.nvdb")
+    int file = vdb_open("vdb_compiled.nvdb")
+    Tensor again = vdb_search(file, q, 3, 32)
+    print(again[0, 0], again[1, 0], again[2, 0])
+    int loaded = vdb_load("vdb_compiled.nvdb")
+    Tensor far = zeros(1, 3)
+    far[0, 0] = 500.0
+    far[0, 1] = 1000.0
+    print(vdb_add(loaded, far), vdb_len(loaded), vdb_len(file))
+    Tensor top = vdb_search(loaded, far, 1)
+    print(top[0, 0])
+    vdb_free(file)
+    vdb_free(loaded)
+
+    # deletes, tags and quantization
+    vdb_delete(db, 10)
+    Tensor after = vdb_search(db, q, 2)
+    print(after[0, 0], after[1, 0], vdb_live(db) + 1)
+    Tensor odd = vdb_search_tagged(db, q, 2, 1)
+    print(odd[0, 0], odd[1, 0])
+    double before = vdb_bytes(db)
+    vdb_quantize(db)
+    print(vdb_bytes(db) < before)
+    Tensor still = vdb_search(db, q, 1)
+    print(still[0, 0])
+    vdb_free(db)
+
+    # a budget, and the index a workload is given
+    int capped = vdb_flat(4, "l2")
+    vdb_budget(capped, 42)
+    Tensor z = zeros(1, 4)
+    print(vdb_add(capped, z), vdb_add(capped, z), vdb_bytes(capped))
+    int chosen = vdb_auto(4, "cosine", 100, 10)
+    int other = vdb_flat(4, "l2")
+    print(vdb_add(chosen, z) - vdb_add(other, z), vdb_live(other) - 1)

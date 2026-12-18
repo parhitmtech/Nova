@@ -129,12 +129,56 @@ ignite:
 `orbit` imports a module: from the standard library, as here, or one of your own files. Type `train` and accept
 the snippet for a complete training loop.
 
+## 7. A first quantum program
+
+Install the companion extension, **Nova Quantum Compiler** (search for it in the Extensions view, or
+`code --install-extension parhitmathur.nova-quantum --pre-release`). It ships Nova's quantum compiler, built on MLIR
+and LLVM, and compiles circuits for a neutral-atom quantum computer.
+
+Create `bell.nova`:
+
+```nova
+ignite:
+    qubit a = qpu.alloc()
+    qubit b = qpu.alloc()
+    qpu.h(a)
+    qpu.cx(a, b)
+    qpu.probs(a, b)
+```
+
+Above `ignite:` the extension shows what the circuit costs once compiled for the machine, and updates it as you type:
+
+```
+2 qubits · 5 native gates · depth 4 · 1.00 ms on the machine
+```
+
+Click it, or run **Nova Quantum: Show the Compiled Circuit**, to see the circuit at each stage: as written, as the
+machine's native gates (Raman rotations and the Rydberg controlled-Z), and as timed hardware instructions.
+
+Press **Ctrl+F5** (or **Nova Quantum: Run on Simulator**) to run it on the statevector simulator. The two qubits are
+entangled: both 0 or both 1, half the time each.
+
+```
+|00>: 0.5000
+|11>: 0.5000
+```
+
+Qubits follow the rules of quantum mechanics, and the compiler checks them. A quantum state cannot be copied, so a
+gate cannot be given the same qubit twice:
+
+```
+bell.nova:5:15: error[E0528]: 'qpu.cx' is given the same qubit twice
+```
+
+OpenQASM 3 files (`.qasm`), as Qiskit and CUDA-Q write them, compile and run the same way, and **Nova Quantum:
+Export as OpenQASM** writes a Nova circuit as OpenQASM. [QUANTUM.md](QUANTUM.md) explains how circuits are compiled.
+
 ## Where next
 
 - **The language:** [SYNTAX.md](SYNTAX.md) is the tour; [GRAMMAR.md](GRAMMAR.md) is the complete grammar.
 - **Errors:** [ERRORS.md](ERRORS.md) explains every error and warning by its code.
-- **Quantum programs:** the companion extension **Nova Quantum Compiler** adds qubits, quantum gates and OpenQASM,
-  compiled for neutral-atom hardware ([NovaQuantum](https://github.com/parhitmtech/NovaQuantum)).
+- **Quantum programs:** [QUANTUM.md](QUANTUM.md) is the design of the quantum compiler: the `qnova` dialect,
+  decomposition, optimization, routing by moving atoms, and scheduling.
 - **Building from source:** [SETUP.md](SETUP.md).
 
 ## If something does not work

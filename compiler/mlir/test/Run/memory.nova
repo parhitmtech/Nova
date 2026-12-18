@@ -1,0 +1,14 @@
+# RUN: nova-compile %s --memory-report -o %t.exe 2>&1 | FileCheck %s --check-prefix=PREDICTED
+# RUN: env NOVA_MEMORY=1 %t.exe 2>&1 | FileCheck %s --check-prefix=MEASURED
+#
+# The peak the compiler predicts is the peak the compiled program reaches: w and one t at a time, 100 x 100 doubles
+# each, though the loop makes 50 of them.
+
+# PREDICTED: peak: 160000 bytes, at line 13 (alive: line 11, line 13)
+# MEASURED: nova-memory: peak 160000 bytes
+
+ignite:
+    Tensor w = ones(100, 100)
+    for (int i = 0; i < 50; i += 1):
+        Tensor t = w + w
+        print(t[0, 0])

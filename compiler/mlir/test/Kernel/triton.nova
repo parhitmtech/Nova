@@ -1,0 +1,28 @@
+# REQUIRES: triton
+# RUN: nova-compile %S/add.nova --emit=ttir -o %t.ttir
+# RUN: %compile_ttir %t.ttir | FileCheck %s
+# RUN: nova-compile %S/../../../../examples/kernels/matmul.nova --emit=ttir --kernel=matmul -o %t.mm.ttir
+# RUN: %compile_ttir %t.mm.ttir | FileCheck %s --check-prefix=FP32
+# RUN: nova-compile %S/../../../../examples/kernels/matmul.nova --emit=ttir --kernel=matmul_tf32 -o %t.tf32.ttir
+# RUN: %compile_ttir %t.tf32.ttir | FileCheck %s --check-prefix=TF32
+# RUN: nova-compile %S/../../../../examples/kernels/attention.nova --emit=ttir --kernel=attention_tf32 -o %t.att.ttir
+# RUN: %compile_ttir %t.att.ttir | FileCheck %s --check-prefix=ATT
+# RUN: nova-compile %S/../../../../examples/kernels/decode.nova --emit=ttir -o %t.dec.ttir
+# RUN: %compile_ttir %t.dec.ttir | FileCheck %s --check-prefix=DECODE
+#
+# Nova's Triton IR given to Triton's own compiler (docs/KERNELS.md): it parses it with its dialects and takes it to
+# Triton GPU IR, LLVM IR, PTX and a cubin for an A100 (sm_80), no GPU needed. CI installs Triton for this. The
+# matmul's loop is software-pipelined (cp.async copies of the next K step while this one computes), and the TF32 one
+# runs on tensor cores (mma); the exact-FP32 one does not.
+
+# CHECK: triton {{[0-9.]+}}, sm_80: add; stages cubin, llir, ptx, ttgir
+# FP32: sm_80: matmul;
+# FP32: ptx: 0 mma, {{[1-9][0-9]*}} cp.async
+# TF32: sm_80: matmul_tf32;
+# TF32: ptx: {{[1-9][0-9]*}} mma, {{[1-9][0-9]*}} cp.async
+# FlashAttention's two products on tensor cores, its loop over keys pipelined
+# ATT: sm_80: attention_tf32;
+# ATT: ptx: {{[1-9][0-9]*}} mma, {{[1-9][0-9]*}} cp.async
+# Decode over the paged cache: its loads are gathers through the block table, which Triton does not pipeline
+# DECODE: sm_80: decode;
+# DECODE: ptx: 0 mma

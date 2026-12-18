@@ -1,5 +1,7 @@
 // The parse tree's navigation and its printed form (--dump-tree). The parser that builds it is parse.cc.
 #include <algorithm>
+#include <cstdlib>
+#include <string>
 #include "parse_tree.h"
 
 using namespace std;
@@ -8,7 +10,9 @@ using namespace std;
 // it; and whether it starts its own line there (definitions and statements).
 static const struct { const char* name; bool spelled; bool ownLine; } kinds[] = {
     {"File", false, true},          {"FunctionDecl", true, true},  {"ParamList", false, false},
-    {"Param", true, false},        {"ReturnTypes", false, false}, {"StructDecl", true, true},
+    {"Param", true, false},        {"ReturnTypes", false, false}, {"Memory", true, false},
+    {"Kernel", false, false},       {"Fidelity", true, false},
+    {"StructDecl", true, true},
     {"ClassDecl", true, true},      {"TypeParams", false, false},  {"TypeParam", true, false},
     {"Extends", false, false},      {"FieldDecl", true, true},     {"Ignite", false, true},
     {"TypeName", true, false},      {"GenericType", true, false},
@@ -78,4 +82,29 @@ void ParseTree::print(ostream& out) const
 {
     print_node(*this, root(), 0, out);
     out << '\n';
+}
+
+optional<double> fidelity_value(const vector<LexToken>& tokens, uint32_t number)
+{
+    string text(sourceManager.text_at(tokens[number].loc), tokens[number].length);
+    char* end = nullptr;
+    double p = strtod(text.c_str(), &end);
+    if (end != text.c_str() + text.size() || !(p > 0 && p <= 1)) return nullopt;
+    return p;
+}
+
+optional<int64_t> memory_bytes(const vector<LexToken>& tokens, uint32_t amount)
+{
+    auto text = [&](uint32_t i) { return string_view(sourceManager.text_at(tokens[i].loc), tokens[i].length); };
+    string_view unit = amount + 1 < tokens.size() && tokens[amount + 1].kind == ID ? text(amount + 1) : "B";
+    int shift = unit == "B" ? 0 : unit == "KiB" ? 10 : unit == "MiB" ? 20 : unit == "GiB" ? 30 : unit == "TiB" ? 40 : -1;
+    if (shift < 0) return nullopt;
+    int64_t n = 0;
+    for (char c : text(amount))
+    {
+        if (c < '0' || c > '9' || n > (INT64_MAX - (c - '0')) / 10) return nullopt;
+        n = n * 10 + (c - '0');
+    }
+    if (n > (INT64_MAX >> shift)) return nullopt;
+    return n << shift;
 }

@@ -125,6 +125,16 @@ const BOLD   = "\x1b[1m";
 
 let passed = 0, failed = 0, skipped = 0;
 
+// Whether the binary has NovaDB and NovaLM built in: without them, any vdb_* or lm_* call says so
+let native;
+async function hasNative() {
+  if (native === undefined) {
+    const probe = await runCompiler("ignite:\n    print(vdb_len(0))", "", []);
+    native = !(probe.stderr || "").includes("built without NovaDB");
+  }
+  return native;
+}
+
 (async () => {
   const flags = EXTRA_ARGS.length ? `  flags: ${EXTRA_ARGS.join(" ")}` : "";
   console.log(`\n${BOLD}NovaComp Test Runner${RESET}  (${novaFiles.length} test${novaFiles.length !== 1 ? "s" : ""})${flags}\n`);
@@ -137,6 +147,13 @@ let passed = 0, failed = 0, skipped = 0;
     const errPath  = path.join(TESTS_DIR, base + ".error");
     const argPath  = path.join(TESTS_DIR, base + ".args");
     const args     = fs.existsSync(argPath) ? fs.readFileSync(argPath, "utf8").split(/\s+/).filter(Boolean) : [];
+
+    // The vdb* and lm* tests need NovaDB and NovaLM built in (the third_party submodules, built when cargo is installed)
+    if ((base.startsWith("vdb") || base.startsWith("lm")) && !(await hasNative())) {
+      console.log(`  ${YELLOW}SKIP${RESET}  ${base}  (this Nova was built without NovaDB and NovaLM)`);
+      skipped++;
+      continue;
+    }
 
     // Error test: the program must fail (non-zero exit) and stderr must contain every line of .error.
     if (fs.existsSync(errPath)) {

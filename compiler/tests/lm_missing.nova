@@ -1,0 +1,4 @@
+# A file that is not a model: a runtime error (R0014) saying why
+ignite:
+    int lm = lm_open("no-such-model.nvw")
+    print(lm)

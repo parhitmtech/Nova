@@ -1,0 +1,75 @@
+# RUN: nova-compile %s --run | FileCheck %s
+#
+# Gradients through @ and .T compiled (--nova-autodiff): matmul_grad_lhs and _rhs, and a transpose. The CHECK lines
+# are what the interpreter prints for this file, so the compiled gradients are its, batched and broadcast too.
+
+# CHECK: {{\[\[}}-1.5000, 6.3750, 19.5000, 23.5000],
+# CHECK-NEXT:  [8.5000, 9.0000, 11.5000, 28.5000]]
+# CHECK-NEXT: [-4.0000, 5.2500, 14.0000, 16.0000]
+# CHECK-NEXT: {{\[\[}}29.6914, 40.9414, 33.8945],
+# CHECK-NEXT:  [3.1875, 27.1875, 25.7812]]
+# CHECK-NEXT: 29.691406 33.894531 27.187500
+# CHECK-NEXT: {{\[\[\[}}15.0000, 12.0000, 17.0000],
+# CHECK-NEXT:   [11.7500, 9.5000, 13.2500]],
+# CHECK-EMPTY:
+# CHECK-NEXT:  {{\[\[}}11.7500, 9.5000, 13.2500],
+# CHECK-NEXT:   [5.0000, 3.8750, 5.7500]]]
+# CHECK-NEXT: {{\[\[\[}}11.5000, 7.7500],
+# CHECK-NEXT:   [15.5000, 10.2500],
+# CHECK-NEXT:   [9.2500, 6.6250]]]
+# CHECK-NEXT: {{\[\[}}12.7500, 11.5000],
+# CHECK-NEXT:  [17.2500, 15.5000],
+# CHECK-NEXT:  [10.8750, 9.2500]]
+# CHECK-NEXT: {{\[\[}}3.0000, 6.0000, 6.0000],
+# CHECK-NEXT:  [3.0000, 6.0000, 6.0000]]
+
+ignite:
+    # a linear layer, x @ w + bias, and a loss on it
+    Tensor x = ones(3, 2)
+    x[0, 0] = 0.5
+    x[1, 1] = -1.5
+    x[2, 0] = 2.0
+    Tensor w = ones(2, 4)
+    w[0, 1] = -0.25
+    w[1, 3] = 3.0
+    Tensor bias = ones(1, 4)
+    bias[0, 0] = -2.0
+    requires_grad(w)
+    requires_grad(bias)
+    Tensor h = x @ w + bias
+    backward(h * h)
+    print(tensor_grad(w))
+    print(tensor_grad(bias))
+    # one tensor on both sides of @, and both spellings of the transpose
+    Tensor a = ones(2, 3)
+    a[0, 2] = 0.75
+    a[1, 0] = -1.0
+    requires_grad(a)
+    Tensor s = a @ a.T
+    backward(tensor_T(s * s) @ a)
+    print(tensor_grad(a))
+    Tensor ga = tensor_grad(a)
+    print(ga[0, 0], ga[0, 2], ga[1, 1])
+    # batched: p's two matrices each meet q's one (broadcast over the batch) and r (a matrix every row meets)
+    Tensor p = ones(2, 2, 3)
+    p[0, 0, 1] = 2.0
+    p[1, 1, 2] = -0.5
+    Tensor q = ones(1, 3, 2)
+    q[0, 2, 0] = 1.5
+    Tensor r = ones(3, 2)
+    r[1, 1] = 0.25
+    requires_grad(p)
+    requires_grad(q)
+    requires_grad(r)
+    backward((p @ q) * (p @ r))
+    print(tensor_grad(p))
+    print(tensor_grad(q))
+    print(tensor_grad(r))
+    # a matrix on the left against a batch of three: its gradient is the sum of three
+    Tensor m = ones(2, 3)
+    m[1, 1] = 0.5
+    Tensor k = ones(3, 3, 2)
+    k[2, 0, 1] = -2.0
+    requires_grad(m)
+    backward(m @ k)
+    print(tensor_grad(m))

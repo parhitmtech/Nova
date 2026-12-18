@@ -1,0 +1,141 @@
+# Releases the Nova Quantum extension. Pushing a tag nova-quantum-v<version> (the version in
+# editors/vscode/nova-quantum/package.json):
+#   1. checks the version: the tag matches package.json, and CHANGELOG.md has its entry; the unit and grammar tests;
+#   2. builds and tests the packages for each platform, with nova-compile and nova-translate inside, exactly as CI
+#      does (quantum-packages.yml; LLVM and MLIR come from CI's cache);
+#   3. makes a GitHub release with the packages attached;
+#   4. publishes them to the VS Code Marketplace and Open VSX, as a pre-release when the minor version is odd.
+# Nova Quantum depends on the Nova extension, so Nova must be published first (docs/RELEASING.md). Run by hand, it
+# does steps 1 and 2 only, unless "publish" is ticked. Publishing needs the secrets VSCE_PAT and OVSX_PAT.
+name: Release the Nova Quantum extension
+
+on:
+  push:
+    tags: ['nova-quantum-v*']
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish to the Marketplace and Open VSX (otherwise build, test, and stop)
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-nova-quantum
+  cancel-in-progress: false
+
+jobs:
+  version:
+    name: The version to release
+    if: github.repository == 'parhitmtech/NovaQuantum'
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.check.outputs.version }}
+      prerelease: ${{ steps.check.outputs.prerelease }}
+    defaults:
+      run:
+        working-directory: editors/vscode/nova-quantum
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: .nvmrc
+      - id: check
+        run: |
+          version=$(node -p "require('./package.json').version")
+          if [ "$GITHUB_REF_TYPE" = tag ] && [ "$GITHUB_REF_NAME" != "nova-quantum-v$version" ]; then
+            echo "::error::the tag $GITHUB_REF_NAME does not match package.json's version $version (tag nova-quantum-v$version)"; exit 1
+          fi
+          if ! grep -q "^## \[$version\]" CHANGELOG.md; then
+            echo "::error::CHANGELOG.md has no entry for $version (a heading '## [$version]')"; exit 1
+          fi
+          minor=$(echo "$version" | cut -d. -f2)
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "prerelease=$([ $((minor % 2)) -eq 1 ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm run test:grammar
+      - run: npm run test:unit
+
+  package:
+    needs: version
+    uses: ./.github/workflows/quantum-packages.yml
+    with:
+      prerelease: ${{ needs.version.outputs.prerelease == 'true' }}
+
+  release:
+    name: Release ${{ needs.version.outputs.version }}
+    needs: [version, package]
+    if: github.ref_type == 'tag' || inputs.publish
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      PRERELEASE: ${{ needs.version.outputs.prerelease }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: .nvmrc
+      - uses: actions/download-artifact@v7
+        with:
+          pattern: nova-quantum-*.vsix
+          merge-multiple: true
+          path: packages
+      - name: The packages
+        run: ls -l packages && test "$(ls packages/*.vsix | wc -l)" -ge 2
+      - name: GitHub release, with the packages attached
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # the release notes: this version's section of CHANGELOG.md
+          awk -v h="## [$VERSION]" 'index($0, h) == 1 {on=1; next} on && /^## \[/ {exit} on' \
+            editors/vscode/nova-quantum/CHANGELOG.md > notes.md
+          gh release create "$GITHUB_REF_NAME" packages/*.vsix --title "Nova Quantum extension $VERSION" \
+            --notes-file notes.md $([ "$PRERELEASE" = true ] && echo --prerelease)
+      - name: Publish to the VS Code Marketplace
+        env:
+          VSCE_PAT: ${{ secrets.VSCE_PAT }}
+        run: |
+          if [ -z "$VSCE_PAT" ]; then
+            echo "::error::the secret VSCE_PAT is not set: add the Azure DevOps token (Settings > Secrets and variables > Actions; docs/RELEASING.md)"
+            exit 1
+          fi
+          # one package per call: given several at once, the Marketplace has kept only the first
+          for p in packages/*.vsix; do
+            npx --yes @vscode/vsce@4.1.0 publish --packagePath "$p" $([ "$PRERELEASE" = true ] && echo --pre-release)
+          done
+      - name: Publish to Open VSX
+        env:
+          OVSX_PAT: ${{ secrets.OVSX_PAT }}
+        run: |
+          if [ -z "$OVSX_PAT" ]; then
+            echo "::error::the secret OVSX_PAT is not set: add the Open VSX token (Settings > Secrets and variables > Actions; docs/RELEASING.md)"
+            exit 1
+          fi
+          for p in packages/*.vsix; do
+            npx --yes ovsx@1.4.0 publish "$p" $([ "$PRERELEASE" = true ] && echo --pre-release)
+          done
+      # vsce has reported a package published that the Marketplace then did not serve: each platform's package is
+      # downloaded back (the Marketplace takes a few minutes to verify a new one)
+      - name: Each platform's package is on the Marketplace
+        run: |
+          name=$(node -p "require('./editors/vscode/nova-quantum/package.json').name")
+          for p in packages/*.vsix; do
+            target=$(basename "$p" .vsix | grep -oE '(linux|win32|darwin|alpine)-(x64|arm64|armhf)$')
+            url="https://marketplace.visualstudio.com/_apis/public/gallery/publishers/parhitmathur/vsextensions/$name/$VERSION/vspackage?targetPlatform=$target"
+            for i in $(seq 1 30); do
+              code=$(curl -s -o /dev/null -w '%{http_code}' -L "$url")
+              [ "$code" = 200 ] && break
+              sleep 30
+            done
+            if [ "$code" != 200 ]; then
+              echo "::error::the Marketplace does not serve $name $VERSION for $target (HTTP $code); publish packages/$(basename "$p") again"
+              exit 1
+            fi
+            echo "$name $VERSION for $target: on the Marketplace"
+          done

@@ -1,0 +1,15 @@
+module {
+  tt.func public @advance(%arg0: !tt.ptr<f32> {tt.divisibility = 16 : i32}) attributes {noinline = false} {
+    %0 = tt.make_range {end = 2 : i32, start = 0 : i32} : tensor<2xi32>
+    %1 = tt.splat %arg0 : !tt.ptr<f32> -> tensor<2x!tt.ptr<f32>>
+    %2 = tt.addptr %1, %0 : tensor<2x!tt.ptr<f32>>, tensor<2xi32>
+    %3 = tt.load %2 : tensor<2x!tt.ptr<f32>>
+    %4 = arith.constant 1.000000e+00 : f32
+    %5 = tt.splat %4 : f32 -> tensor<2xf32>
+    %6 = arith.addf %3, %5 : tensor<2xf32>
+    %7 = tt.splat %arg0 : !tt.ptr<f32> -> tensor<2x!tt.ptr<f32>>
+    %8 = tt.addptr %7, %0 : tensor<2x!tt.ptr<f32>>, tensor<2xi32>
+    tt.store %8, %6 : tensor<2x!tt.ptr<f32>>
+    tt.return
+  }
+}

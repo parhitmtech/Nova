@@ -1,0 +1,25 @@
+module {
+  tt.func public @add(%arg0: !tt.ptr<f32> {tt.divisibility = 16 : i32}, %arg1: !tt.ptr<f32> {tt.divisibility = 16 : i32}, %arg2: !tt.ptr<f32> {tt.divisibility = 16 : i32}, %arg3: i32) attributes {noinline = false} {
+    %0 = tt.get_program_id x : i32
+    %1 = arith.constant 1024 : i32
+    %2 = arith.muli %0, %1 : i32
+    %3 = tt.make_range {end = 1024 : i32, start = 0 : i32} : tensor<1024xi32>
+    %4 = tt.splat %2 : i32 -> tensor<1024xi32>
+    %5 = arith.addi %4, %3 : tensor<1024xi32>
+    %6 = tt.splat %arg3 : i32 -> tensor<1024xi32>
+    %7 = arith.cmpi slt, %5, %6 : tensor<1024xi32>
+    %8 = tt.splat %arg0 : !tt.ptr<f32> -> tensor<1024x!tt.ptr<f32>>
+    %9 = tt.addptr %8, %5 : tensor<1024x!tt.ptr<f32>>, tensor<1024xi32>
+    %10 = arith.constant dense<0.000000e+00> : tensor<1024xf32>
+    %11 = tt.load %9, %7, %10 : tensor<1024x!tt.ptr<f32>>
+    %12 = tt.splat %arg1 : !tt.ptr<f32> -> tensor<1024x!tt.ptr<f32>>
+    %13 = tt.addptr %12, %5 : tensor<1024x!tt.ptr<f32>>, tensor<1024xi32>
+    %14 = arith.constant dense<0.000000e+00> : tensor<1024xf32>
+    %15 = tt.load %13, %7, %14 : tensor<1024x!tt.ptr<f32>>
+    %16 = arith.addf %11, %15 : tensor<1024xf32>
+    %17 = tt.splat %arg2 : !tt.ptr<f32> -> tensor<1024x!tt.ptr<f32>>
+    %18 = tt.addptr %17, %5 : tensor<1024x!tt.ptr<f32>>, tensor<1024xi32>
+    tt.store %18, %16, %7 : tensor<1024x!tt.ptr<f32>>
+    tt.return
+  }
+}

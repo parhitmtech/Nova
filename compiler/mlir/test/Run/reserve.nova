@@ -1,0 +1,24 @@
+# RUN: nova-compile %s --emit=llvm-dialect | FileCheck %s --check-prefix=RESERVED
+# RUN: nova-compile %s --logical --run | FileCheck %s
+#
+# A GHZ state on 6 qubits: the compiled program reserves all 6 first, and the state, allocated once, is the one grown a
+# qubit at a time would be.
+
+# RESERVED: llvm.call @nova_q_reserve
+# CHECK:      |000000>: 0.5000
+# CHECK-NEXT: |111111>: 0.5000
+
+ignite:
+    qubit a = qpu.alloc()
+    qubit b = qpu.alloc()
+    qubit c = qpu.alloc()
+    qubit d = qpu.alloc()
+    qubit e = qpu.alloc()
+    qubit f = qpu.alloc()
+    qpu.h(a)
+    qpu.cx(a, b)
+    qpu.cx(b, c)
+    qpu.cx(c, d)
+    qpu.cx(d, e)
+    qpu.cx(e, f)
+    qpu.probs(a, b, c, d, e, f)

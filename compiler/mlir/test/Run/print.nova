@@ -1,9 +1,9 @@
-# RUN: nova-lower %s | nova-opt --nova-to-llvm | mlir-translate --mlir-to-llvmir -o %t.ll
-# RUN: clang -Wno-override-module %t.ll %nova_runtime -o %t.exe
+# RUN: nova-compile %s -o %t.exe
 # RUN: %t.exe | FileCheck %s
 #
-# print, as Python's, compiled to a native binary: several values with a space between them, and print() for an empty
-# line. The CHECK lines are what the interpreter prints (compiler/tests/print_values.nova has the same rules).
+# print, as Python's, compiled to a native binary: several values with a space between them, print() for an empty
+# line, and a tensor, which ends its own line. The CHECK lines are what the interpreter prints
+# (compiler/tests/print_values.nova has the same rules).
 
 ignite:
     int total = 30
@@ -14,3 +14,7 @@ ignite:
     print()
     # CHECK-NEXT: 7
     print(7)
+    Tensor t = ones(1, 2)
+    # CHECK-NEXT: [1.0000, 1.0000]
+    # CHECK-NEXT: 3
+    print(t, 3)

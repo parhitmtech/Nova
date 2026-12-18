@@ -1,0 +1,14 @@
+# REQUIRES: triton
+# RUN: %ttir_interp --check --nova-compile nova-compile --examples %S/../../../../examples/kernels | FileCheck %s
+#
+# What Nova's kernels compute (docs/KERNELS.md): their Triton IR run on the CPU by a NumPy interpreter
+# (compiler/kernels/nova/ttir_interp.py), program by program over the launch grid, against NumPy. Sizes that are not
+# multiples of the blocks, so every masked edge counts; TF32 within its rounding.
+
+# CHECK: add, 3000 {{.*}}: ok
+# CHECK: matmul, 70x90x45 {{.*}}: ok
+# CHECK: matmul_tf32, 70x90x45 {{.*}}: ok
+# CHECK: attention, 2 heads x 100 x 64 {{.*}}: ok
+# CHECK: attention_tf32, 2 heads x 100 x 64 {{.*}}: ok
+# CHECK: decode, paged, lengths 5/70/130 {{.*}}: ok
+# CHECK-NOT: FAILED

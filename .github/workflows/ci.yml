@@ -63,6 +63,8 @@ jobs:
         working-directory: compiler
     steps:
       - uses: actions/checkout@v7
+        with:
+          submodules: true  # NovaDB, for the vdb_* built-ins
       - uses: actions/setup-node@v7
         with:
           node-version-file: .nvmrc
@@ -89,6 +91,8 @@ jobs:
         working-directory: compiler
     steps:
       - uses: actions/checkout@v7
+        with:
+          submodules: true  # NovaDB, for the vdb_* built-ins
       - uses: actions/setup-node@v7
         with:
           node-version-file: .nvmrc
@@ -108,6 +112,16 @@ jobs:
         env:
           ASAN_OPTIONS: detect_leaks=0
           UBSAN_OPTIONS: print_stacktrace=1,halt_on_error=1
+      - name: The collectives' schedules, the ring (P1) and the rails between nodes (P5), plain and under sanitizers
+        run: |
+          make -C mlir/runtime/gpu/dist check
+          clang -std=c11 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all \
+            mlir/runtime/gpu/dist/ring.c mlir/runtime/gpu/dist/ring_check.c -o /tmp/ring_check_san
+          /tmp/ring_check_san
+          clang -std=c11 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all \
+            mlir/runtime/gpu/dist/rail.c mlir/runtime/gpu/dist/ring.c mlir/runtime/gpu/dist/rail_check.c \
+            -o /tmp/rail_check_san
+          /tmp/rail_check_san
 
   # The front end runs on every keystroke in an editor, so no input may crash it: libFuzzer feeds it changed
   # versions of the golden tests and the standard library, under ASan and UBSan, for two minutes per pull request.
@@ -166,6 +180,8 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
+        with:
+          submodules: true  # NovaDB and NovaLM: the vdb_* built-ins in compiled code (test/Run/vdb.nova)
       # LLVM/MLIR 20 from apt.llvm.org, the same packages as the local WSL build; clang links the binaries the
       # test/Run tests compile and run
       - name: Install LLVM and MLIR 20
@@ -173,7 +189,7 @@ jobs:
           wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key | sudo tee /etc/apt/trusted.gpg.d/apt.llvm.org.asc
           echo "deb https://apt.llvm.org/noble/ llvm-toolchain-noble-20 main" | sudo tee /etc/apt/sources.list.d/llvm-20.list
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends llvm-20-dev llvm-20-tools libmlir-20-dev mlir-20-tools clang-20 ninja-build
+          sudo apt-get install -y --no-install-recommends llvm-20-dev llvm-20-tools libmlir-20-dev mlir-20-tools clang-20 libclang-rt-20-dev ninja-build
           pipx install lit  # the runner's Python is externally managed (PEP 668), so not pip
       - name: Configure
         run: >-
@@ -182,6 +198,117 @@ jobs:
           -DLLVM_EXTERNAL_LIT="$(command -v lit)"  # pipx's bin dir differs by machine
       - name: Build nova-opt and run the dialect tests
         run: ninja -C build/mlir check-nova
+      # A program run as ranks (--data-parallel, docs/DISTRIBUTED.md P2) is threads that share gradients: compiled
+      # with the runtime under ThreadSanitizer, at 2 to 8 ranks and buckets down to one gradient each
+      - name: Data and tensor parallelism's ranks under ThreadSanitizer
+        run: |
+          R=compiler/mlir/runtime
+          # ... and at ZeRO's stages (P3), where the communication threads also free gradients and gather weights
+          for cfg in "2 25MiB 0" "4 256 0" "8 1 0" "4 256 1" "8 1 2" "2 25MiB 2" "4 256 3" "8 1 3"; do
+            set -- $cfg
+            build/mlir/bin/nova-compile compiler/mlir/test/Run/zero.nova --data-parallel=$1 --bucket=$2 --zero=$3 \
+              --emit=llvm-ir 2>/dev/null > /tmp/ranks.ll
+            clang-20 -g -O1 -fsanitize=thread -Wno-override-module /tmp/ranks.ll $R/nova_runtime.c $R/nova_ranks.c \
+              $R/nova_quantum.c $R/nova_vdb.c $R/gpu/dist/ring.c -lpthread -lm -o /tmp/ranks
+            for i in 1 2 3; do TSAN_OPTIONS=halt_on_error=1 /tmp/ranks > /dev/null; done
+            echo "$1 ranks, buckets of $2, ZeRO stage $3: no races"
+          done
+          # ... and tensor parallelism (P4): the layouts named by shard() and the ones the compiler chooses
+          for prog in tensor-parallel tensor-parallel-auto; do
+            for n in 2 4 8; do
+              build/mlir/bin/nova-compile compiler/mlir/test/Run/$prog.nova --tensor-parallel=$n --emit=llvm-ir \
+                2>/dev/null > /tmp/ranks.ll
+              clang-20 -g -O1 -fsanitize=thread -Wno-override-module /tmp/ranks.ll $R/nova_runtime.c $R/nova_ranks.c \
+                $R/nova_quantum.c $R/nova_vdb.c $R/gpu/dist/ring.c -lpthread -lm -o /tmp/ranks
+              for i in 1 2 3; do TSAN_OPTIONS=halt_on_error=1 /tmp/ranks > /dev/null; done
+              echo "$prog, $n ranks: no races"
+            done
+          done
+      # Nova's @kernel functions given to Triton's own compiler, which takes their Triton IR to PTX without a GPU
+      # (docs/KERNELS.md; test/Kernel/triton.nova)
+      - name: Nova kernels through Triton's compiler
+        run: |
+          python3 -m venv /tmp/triton
+          /tmp/triton/bin/pip install --quiet triton==3.2.0 setuptools numpy
+          cargo build --release --quiet --manifest-path compiler/third_party/NovaLM/Cargo.toml --bin novalm
+          export NOVA_TRITON_PYTHON=/tmp/triton/bin/python
+          export NOVALM_BIN=$PWD/compiler/third_party/NovaLM/target/release/novalm
+          lit -v build/mlir/test --filter Kernel
+          # The SOL jobs' Triton IR, committed so a GPU node needs no Nova compiler, is what Nova writes now
+          NOVA_COMPILE=$PWD/build/mlir/bin/nova-compile bash compiler/kernels/nova/gen_ttir.sh
+          git diff --exit-code compiler/kernels/nova/ttir || { echo "::error::compiler/kernels/nova/ttir is stale: run gen_ttir.sh"; exit 1; }
+      # Every program nova-compile compiles must behave as the interpreter does: the same stdout, stderr and exit
+      # status (compiler/mlir/utils/difftest.py)
+      - name: Build the interpreter
+        run: make -C compiler -j4
+      - name: Differential test, native code against the interpreter
+        run: >-
+          python3 compiler/mlir/utils/difftest.py --build build/mlir --interpreter compiler/build/nova
+          compiler/tests compiler/benchmarks compiler/benchmarks/compare compiler/mlir/test/Run
+      # Benchmark circuits compiled for the neutral-atom machine (decompose, optimize, route, schedule) must give the
+      # same probabilities as written, on the runtime's simulator (compiler/mlir/utils/qbench.py)
+      - name: Quantum circuits, compiled against logical, on the simulator
+        run: python3 compiler/mlir/utils/qbench.py --build build/mlir
+      # The quantum pipeline against an outside simulator: circuits through OpenQASM 3 to and from Qiskit
+      # (compiler/mlir/utils/qiskit_check.py)
+      - name: Quantum circuits against Qiskit, through OpenQASM
+        run: |
+          python3 -m venv /tmp/qiskit
+          /tmp/qiskit/bin/pip install --quiet qiskit qiskit-qasm3-import
+          /tmp/qiskit/bin/python compiler/mlir/utils/qiskit_check.py --build build/mlir
+      # The Nova Quantum extension in VS Code, with the tools this job built: its numbers above a circuit, OpenQASM's
+      # errors, the compiled circuit's view, the export, and Run on Simulator
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: .nvmrc
+      - name: Nova Quantum in VS Code
+        run: |
+          ninja -C build/mlir nova-compile nova-translate
+          (cd editors/vscode/nova && npm ci && npm run build)
+          cd editors/vscode/nova-quantum && npm ci && npm run build
+          NOVA_QUANTUM_BIN=$GITHUB_WORKSPACE/build/mlir/bin xvfb-run -a npm run test:extension
+
+  # Nova Quantum's packages, with nova-compile and nova-translate built against a static LLVM and MLIR
+  # (.github/workflows/quantum-packages.yml; LLVM and MLIR are built once, then come from the cache)
+  quantum-packages:
+    name: Nova Quantum packages
+    uses: ./.github/workflows/quantum-packages.yml
+
+  vscode-quantum:
+    name: VS Code extension (nova-quantum)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: editors/vscode/nova-quantum
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+          cache-dependency-path: editors/vscode/nova-quantum/package-lock.json
+      - run: npm ci
+      - run: cmp LICENSE ../../../LICENSE
+      - name: Type-check
+        run: npm run typecheck
+      - name: The OpenQASM grammar's scopes (test/grammar)
+        run: npm run test:grammar
+      - name: Reading the tools' output (test/unit)
+        run: npm run test:unit
+      - run: npm run package
+      - name: Package holds exactly the expected files
+        run: |
+          unzip -Z1 nova-quantum-*.vsix | sort > files.txt
+          cat files.txt
+          for f in extension/package.json extension/LICENSE.txt extension/icon.png extension/readme.md \
+                   extension/changelog.md extension/openqasm-configuration.json extension/dist/extension.js \
+                   extension/syntaxes/openqasm.tmLanguage.json extension/syntaxes/nova-quantum.injection.json; do
+            grep -qx "$f" files.txt || { echo "::error::$f is missing from the package"; exit 1; }
+          done
+          if grep -qE 'node_modules|/src/|/test/|\.ts$|\.map$' files.txt; then
+            echo "::error::sources, tests or dependencies leaked into the package"; exit 1
+          fi
 
   frontend:
     name: Frontend lint and build
@@ -204,7 +331,7 @@ jobs:
       - run: npm run build
 
   vscode:
-    name: VS Code extension
+    name: VS Code extension (nova)
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     defaults:
@@ -245,7 +372,8 @@ jobs:
           unzip -Z1 nova-*.vsix | sort > files.txt
           cat files.txt
           for f in extension/package.json extension/LICENSE.txt extension/icon.png extension/readme.md \
-                   extension/changelog.md extension/language-configuration.json extension/dist/extension.js                    extension/dist/debugAdapter.js \
+                   extension/changelog.md extension/language-configuration.json extension/dist/extension.js \
+                   extension/dist/debugAdapter.js \
                    extension/syntaxes/nova.tmLanguage.json extension/snippets/nova.json; do
             grep -qx "$f" files.txt || { echo "::error::$f is missing from the package"; exit 1; }
           done
@@ -289,7 +417,7 @@ jobs:
     name: Docker images
     needs: [backend, compiler]
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 45  # the worker image builds the native compiler against LLVM/MLIR 20
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7

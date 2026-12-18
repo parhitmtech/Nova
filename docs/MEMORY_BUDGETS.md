@@ -1,7 +1,13 @@
 # Memory budgets: knowing at compile time whether a program fits
 
-A design for an applied-research project in Nova and NovaQuantum. Status: **proposal**. Nothing here is implemented
-yet; each milestone below lists what it builds and how it is tested.
+A design for an applied-research project in Nova and NovaQuantum. Status: **M1, Q1 and M2 built**:
+- the peak report (`--memory-report`), with tensors freed by reference counting;
+- qubit limits and allocate-once;
+- `--memory-budget` and `@memory` budgets, checked at compile time or at run time;
+- autodiff in the compiler (`--nova-autodiff`), and recomputation and micro-batching to fit.
+
+M0 (the failure collection) and M3 (fallback plans and guards) are not built. Each milestone below lists what it
+builds and how it is tested.
 
 ## 1. The problem
 
@@ -67,9 +73,10 @@ What the design builds on, and what it has to work around:
   limit (ROADMAP section 0). A first, concrete runtime fix for this project.
 - **NovaQuantum's simulators grow the state one qubit at a time.** The CPU runtime `realloc`s; the GPU runtime
   (`runtime/gpu/statevector.cu`) allocates the doubled state, copies, then frees the old one. Growing to n qubits
-  on the GPU therefore needs 1.5 times the final state for a moment (on the CPU too, whenever `realloc` cannot grow
-  the block in place): going from 31 to 32 qubits needs 32 GiB + 64 GiB = 96 GiB
-  at once, more than an A100's 80 GB, although the final 64 GiB state would fit. The qubit count is known at compile
+  on the GPU therefore needs 1.5 times the final state for a moment: going from 31 to 32 qubits needs 32 GiB + 64 GiB
+  = 96 GiB at once, more than an A100's 80 GB, although the final 64 GiB state would fit. Not so on the CPU under
+  Linux: measured at 26 and 28 qubits, `realloc` grows a block this large in place (glibc remaps its pages), and the
+  peak is the final state; growing is only slower (18–50% in those runs). The qubit count is known at compile
   time, so this peak is avoidable (section 6). The simulators also stop at a fixed count (30 qubits on the CPU, 32 on
   the GPU) with a runtime error, after the program has started.
 
@@ -222,8 +229,10 @@ need 128 GiB. In the `qnova` dialect qubits are linear SSA values, so the number
 1. **Count the qubits** a program allocates, through functions, branches and loops (a loop that allocates qubits per
    iteration gives a count in the loop bound). This gives the peak exactly: no aliasing, no reference counting.
 2. **Allocate once.** With the count known, the runtime allocates the final state at the start instead of doubling it
-   qubit by qubit. That removes the 1.5x peak of section 3: 32 qubits then fit on an 80 GB A100 (64 GiB), where
-   growing to them needs 96 GiB. (To confirm on SOL: M0.)
+   qubit by qubit. That removes the GPU's 1.5x peak of section 3: 32 qubits then fit on an 80 GB A100 (64 GiB),
+   where growing to them needs 96 GiB. Confirmed on SOL's A100-SXM4-80GB (`runtime/gpu/reserve_sol.sh`): grown to 32
+   qubits, the runtime runs out of device memory; reserved, it runs, with 65,965 MiB in use at most (the 64 GiB
+   state and CUDA's own memory).
 3. **Budgets and errors at compile time.** `@memory` on a circuit, and the simulator's limit, checked before running:
 
    ```

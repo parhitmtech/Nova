@@ -1,0 +1,35 @@
+# Matrix multiplication as a GPU kernel (docs/KERNELS.md, D2): each program computes one 64 x 64 block of C, walking
+# K in steps of 32: a 64 x 32 block of A and a 32 x 64 block of B, multiplied into an accumulator (tile.dot). Row-major
+# matrices: A is M x K, B is K x N, C is M x N.
+#   nova-compile examples/kernels/matmul.nova --emit=ttir -o matmul.ttir
+#   compiler/kernels/nova/run_kernel.py matmul.ttir matmul        on SOL, against cuBLAS
+
+@kernel
+def matmul(Tensor a, Tensor b, Tensor c, int M, int N, int K):
+    Block<int> rm = tile.program_id(0) * 64 + tile.arange(0, 64)
+    Block<int> rn = tile.program_id(1) * 64 + tile.arange(0, 64)
+    Block<int> rk = tile.arange(0, 32)
+    Block<float> acc = tile.zeros(64, 64)
+    for (int k = 0; k < K; k += 32):
+        Block<int> ka = k + rk
+        Block<float> x = tile.load(a, tile.column(rm) * K + tile.row(ka), tile.column(rm) < M and tile.row(ka) < K)
+        Block<float> y = tile.load(b, tile.column(ka) * N + tile.row(rn), tile.column(ka) < K and tile.row(rn) < N)
+        acc = tile.dot(x, y, acc)
+    tile.store(c, tile.column(rm) * N + tile.row(rn), acc, tile.column(rm) < M and tile.row(rn) < N)
+
+# The same on tensor cores: inputs rounded to TF32 (a 10-bit mantissa), products summed in f32
+@kernel
+def matmul_tf32(Tensor a, Tensor b, Tensor c, int M, int N, int K):
+    Block<int> rm = tile.program_id(0) * 64 + tile.arange(0, 64)
+    Block<int> rn = tile.program_id(1) * 64 + tile.arange(0, 64)
+    Block<int> rk = tile.arange(0, 32)
+    Block<float> acc = tile.zeros(64, 64)
+    for (int k = 0; k < K; k += 32):
+        Block<int> ka = k + rk
+        Block<float> x = tile.load(a, tile.column(rm) * K + tile.row(ka), tile.column(rm) < M and tile.row(ka) < K)
+        Block<float> y = tile.load(b, tile.column(ka) * N + tile.row(rn), tile.column(ka) < K and tile.row(rn) < N)
+        acc = tile.dot_tf32(x, y, acc)
+    tile.store(c, tile.column(rm) * N + tile.row(rn), acc, tile.column(rm) < M and tile.row(rn) < N)
+
+ignite:
+    print("matmul and matmul_tf32 are kernels: compile them with nova-compile --emit=ttir")

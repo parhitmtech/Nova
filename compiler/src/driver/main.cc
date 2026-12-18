@@ -181,7 +181,20 @@ int main(int argc, char* argv[])
         if (!diagnostics.has_errors() && !flag_dump_tree) checked = check_tree(tree);
         if (!diagnostics.has_errors() && !flag_dump_tree && !flag_check)
         {
-            uint32_t n = unlowered(tree, checked);
+            // A quantum circuit (a qubit, or a qpu.* call) runs only as native code, on the runtime's simulator
+            for (uint32_t m = 0; m < tree.nodes.size(); m++)
+            {
+                bool qubit = m < checked.nodeTypes.size() && checked.nodeTypes[m] == TypeTable::Qubit;
+                bool qpu = tree.kind(m) == NodeKind::Name && checked.refs[m] != NoEntity &&
+                           checked.entities[checked.refs[m]].kind == EntityKind::Module && tree.spelling(m) == "qpu";
+                if (qubit || qpu)
+                {
+                    report_node(tree, m, DiagCode::NotLowered, "quantum operations run only in native code: compile "
+                                "this program with nova-compile");
+                    break;
+                }
+            }
+            uint32_t n = diagnostics.has_errors() ? NoNode : unlowered(tree, checked);
             if (n != NoNode) report_node(tree, n, DiagCode::NotLowered, "the compiler cannot lower this yet");
         }
         report();

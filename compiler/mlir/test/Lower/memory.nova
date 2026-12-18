@@ -1,0 +1,29 @@
+# RUN: nova-lower %s | FileCheck %s
+# RUN: not nova-lower %S/Inputs/memory_errors.nova 2>&1 | FileCheck %s --check-prefix=ERR
+#
+# @memory(amount unit) on the line before a def: the function's budget, in bytes, as the attribute nova.memory
+
+# CHECK: func.func @step({{.*}}) -> f64 attributes {nova.memory = 85899345920 : i64}
+# CHECK: func.func @tiny() attributes {nova.memory = 512 : i64}
+# CHECK: func.func @plain()
+# CHECK-NOT: nova.memory
+@memory(80 GiB)
+def step(Tensor x) -> double:
+    return x[0, 0]
+
+# A comment between is fine; bytes, if no unit is written
+@memory(512)
+
+def tiny():
+    pass
+
+def plain():
+    pass
+
+ignite:
+    print(step(ones(2, 2)))
+    tiny()
+    plain()
+
+# ERR: memory_errors.nova:3:12: error[E0208]: a budget is a whole number of B, KiB, MiB, GiB or TiB, under 8 EiB
+# ERR: memory_errors.nova:8:1: error[E0201]: expected 'def' after '@memory(...)': a budget belongs to a function, got 'ignite'

@@ -1,0 +1,42 @@
+# Decode attention over a paged KV cache, as a GPU kernel (docs/KERNELS.md, D4): one new token's query against every
+# key and value its sequence has, read through the sequence's block table, the layout of NovaLM's cache (its kv.rs):
+# position p of layer l is in block table[p / 16], at ((block * layers + l) * 16 + p % 16) * kv_dim + kv_head * 64,
+# where kv_dim = kv_heads * 64. One program per (sequence, query head); grouped-query attention (heads / kv_heads
+# query heads to a key-value head). The sequence is walked 64 tokens at a time with FlashAttention's online softmax;
+# with one query row there is no matrix product, so the scores and the weighted values are elementwise and summed.
+#   q:      sequences x heads x 64                 out: the same shape
+#   keys, values: NovaLM's pool (blocks x layers x 16 x kv_dim), f32
+#   tables: sequences x max_blocks, int32          lens: sequences, int32 (tokens in the cache)
+#   nova-compile examples/kernels/decode.nova --emit=ttir -o decode.ttir
+
+@kernel
+def decode(Tensor q, Tensor keys, Tensor values, Tensor tables, Tensor lens, Tensor out, int max_len, int max_blocks, int layer, int layers, int heads, int kv_heads, float scale):
+    int s = tile.program_id(0)
+    int h = tile.program_id(1)
+    int kvh = h / (heads / kv_heads)
+    Block<int> dims = tile.arange(0, 64)
+    Block<float> qv = tile.load(q, (s * heads + h) * 64 + dims)
+    Block<int> len = tile.load_int(lens, s + dims * 0)
+    Block<float> m = tile.zeros(1) - 1.0e30
+    Block<float> l = tile.zeros(1)
+    Block<float> acc = tile.zeros(64)
+    for (int start = 0; start < max_len; start += 64):
+        Block<int> t = start + dims
+        Block<bool> live = t < len
+        # each position's block, from the sequence's block table; then where its key and value are in the pool
+        Block<int> block = tile.load_int(tables, s * max_blocks + t / 16, live)
+        Block<int> base = ((block * layers + layer) * 16 + t % 16) * (kv_heads * 64) + kvh * 64
+        Block<float> kb = tile.load(keys, tile.column(base) + tile.row(dims), tile.column(live))
+        Block<float> sc = tile.sum(tile.row(qv) * kb, 1) * scale
+        sc = tile.where(live, sc, -1.0e30)
+        Block<float> mnew = tile.maximum(m, tile.max(tile.row(sc), 1))
+        Block<float> p = tile.exp(tile.column(sc) - tile.row(mnew))
+        Block<float> alpha = tile.exp(m - mnew)
+        l = l * alpha + tile.sum(p, 0)
+        Block<float> vb = tile.load(values, tile.column(base) + tile.row(dims), tile.column(live))
+        acc = acc * alpha + tile.sum(p * vb, 0)
+        m = mnew
+    tile.store(out, (s * heads + h) * 64 + dims, acc / l)
+
+ignite:
+    print("decode is a kernel: compile it with nova-compile --emit=ttir")

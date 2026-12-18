@@ -20,6 +20,7 @@ extern const map<string, TensorOp> TENSOR_OP_MAP;  // the tensor built-ins, and 
 extern const set<TensorOp> TENSOR_VOID_OPS;        // (builtins.cc)
 extern const set<TensorOp> TENSOR_DOUBLE_OPS;
 extern const set<TensorOp> TENSOR_INT_OPS;
+extern const set<TensorOp> TENSOR_STRING_OPS;
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Types
@@ -28,7 +29,7 @@ extern const set<TensorOp> TENSOR_INT_OPS;
 TypeTable::TypeTable()
 {
     for (TypeKind k : {TypeKind::Unknown, TypeKind::Int, TypeKind::Float, TypeKind::Double, TypeKind::Bool,
-         TypeKind::String, TypeKind::Tensor, TypeKind::Array, TypeKind::None})
+         TypeKind::String, TypeKind::Tensor, TypeKind::Array, TypeKind::None, TypeKind::Qubit})
     {
         intern({k});
     }
@@ -57,6 +58,8 @@ string type_name(const CheckResult& checked, TypeId id)
         case TypeKind::Tensor:      return "Tensor";
         case TypeKind::Array:       return "array";
         case TypeKind::None:        return "none";
+        case TypeKind::Qubit:       return "qubit";
+        case TypeKind::Block:       return "Block<" + type_name(checked, t.a) + ">";
         case TypeKind::Vector:      return "vector<" + type_name(checked, t.a) + ">";
         case TypeKind::Map:         return "map<" + type_name(checked, t.a) + ", " + type_name(checked, t.b) + ">";
         case TypeKind::Struct:      return string(names.text(checked.entities[t.a].name));
@@ -75,7 +78,8 @@ string type_name(const CheckResult& checked, TypeId id)
 namespace {
     constexpr TypeId Unknown = TypeTable::Unknown, Int = TypeTable::Int, Float = TypeTable::Float,
                      Double = TypeTable::Double, Bool = TypeTable::Bool, String = TypeTable::String,
-                     Tensor = TypeTable::Tensor, Array = TypeTable::Array, None = TypeTable::None;
+                     Tensor = TypeTable::Tensor, Array = TypeTable::Array, None = TypeTable::None,
+                     Qubit = TypeTable::Qubit;
 
     bool is_number(TypeId t) { return t == Int || t == Float || t == Double || t == Bool; }
 
@@ -179,6 +183,19 @@ namespace {
             void construct(uint32_t n, TypeId type, const vector<TypeId>& args);
             TypeId call_member(uint32_t n, uint32_t callee, const vector<uint32_t>& args, bool statement);
             TypeId call_module(uint32_t n, const string& module, const string& method, const vector<uint32_t>& args);
+            TypeId call_qpu(uint32_t n, const string& method, const vector<uint32_t>& args);
+            TypeId call_tile(uint32_t n, const string& method, const vector<uint32_t>& args);
+            bool in_kernel() const { return context.function != NoNode && is_kernel(context.function); }
+            bool is_kernel(uint32_t fn) const
+            {
+                for (uint32_t k : tree.children(fn))
+                    if (tree.kind(k) == NodeKind::Kernel) return true;
+                return false;
+            }
+            TypeId block_of(TypeId elem) { return out.types.intern({TypeKind::Block, elem}); }
+            TypeId element(TypeId t) { return kind(t) == TypeKind::Block ? TypeId(out.types[t].a) : t; }
+            TypeId block_binary(uint32_t n, TokenType op, TypeId lt, TypeId rt);
+            bool qpu_alloc(uint32_t n);  // whether n is the call qpu.alloc()
             TypeId call_method(uint32_t n, uint32_t callee, TypeId object, const vector<TypeId>& args);
             TypeId call_container(uint32_t n, uint32_t callee, TypeId container, const vector<TypeId>& args, bool statement);
             void check_key(uint32_t n, uint32_t container, TypeId type, TypeId key);
@@ -350,6 +367,7 @@ namespace {
             case BOOL_TYPE:     return Bool;
             case STRING_TYPE:   return String;
             case TENSOR_TYPE:   return Tensor;  // Tensor<float> too: the element type is checked by the lexer
+            case QUBIT_TYPE:    return Qubit;
             default:            break;
         }
         uint32_t e = out.refs[n];
@@ -392,6 +410,18 @@ namespace {
         }
         if (ent.kind == EntityKind::TypeParam) return type_argument(e);
         if (ent.kind != EntityKind::BuiltinType) return Unknown;
+
+        if (text(n) == "Block")  // Block<int>, Block<float>, Block<bool>: a kernel's block
+        {
+            TypeId elem = args.size() == 1 ? written(args[0], report) : Unknown;
+            if (elem != Int && elem != Float && elem != Bool)
+            {
+                if (report)
+                    error(n, DiagCode::InvalidTypeArgument, "a block is Block<int>, Block<float> or Block<bool>");
+                return Unknown;
+            }
+            return block_of(elem);
+        }
 
         // vector<T>, map<K, V>
         bool isMap = text(n) == "map";
@@ -462,7 +492,7 @@ namespace {
         uint32_t outer = context.instance;
         context.instance = instance;
         Signature s;
-        vector<uint32_t> kids = tree.children(fn);  // ParamList, ReturnTypes if written, Block
+        vector<uint32_t> kids = tree.children(fn);  // ParamList, ReturnTypes if written, Memory if written, Block
         for (uint32_t p : tree.children(kids[0]))
         {
             if (tree.token(p).kind == SELF) continue;
@@ -476,7 +506,7 @@ namespace {
                 s.params.push_back(Unknown);
             }
         }
-        s.inferred = kids.size() == 2;
+        s.inferred = tree.kind(kids[1]) != NodeKind::ReturnTypes;
         if (!s.inferred)
         {
             for (uint32_t t : tree.children(kids[1])) s.returns.push_back(written(t, false));
@@ -532,7 +562,20 @@ namespace {
             }
             set_variable(p, sig.params[i++]);
         }
-        if (kids.size() == 3)
+        if (is_kernel(fn))  // a kernel takes pointers to tensors' data and numbers, and returns nothing
+        {
+            size_t k = 0;
+            for (uint32_t p : tree.children(kids[0]))
+            {
+                TypeId t = k < sig.params.size() ? sig.params[k++] : Unknown;
+                if (t != Tensor && t != Int && t != Float && t != Unknown)
+                    error(p, DiagCode::ArgumentType, "a @kernel takes Tensor, int and float parameters, not " + name(t) +
+                             " ('" + text(p) + "')");
+            }
+            if (tree.kind(kids[1]) == NodeKind::ReturnTypes)
+                error(kids[1], DiagCode::ReturnType, "a @kernel returns nothing: it writes its results with tile.store");
+        }
+        if (tree.kind(kids[1]) == NodeKind::ReturnTypes)
         {
             for (uint32_t t : tree.children(kids[1]))
             {
@@ -664,6 +707,11 @@ namespace {
             case NodeKind::VarDecl:
             {
                 TypeId declared = written(kids[0], true);
+                if (declared == Qubit && !qpu_alloc(kids.size() > 1 ? kids[1] : NoNode))
+                {
+                    error(n, DiagCode::QubitCopy, "qubit '" + text(n) + "' starts from qpu.alloc(), a fresh qubit: a quantum state cannot be "
+                             "copied (no-cloning)");
+                }
                 if (kids.size() > 1) check_assign(n, expr(kids[1]), declared);
                 else if (declared == String)
                 {
@@ -719,6 +767,13 @@ namespace {
             } 
             case NodeKind::Assign:
             {
+                if (expr(kids[0]) == Qubit)
+                {
+                    error(n, DiagCode::QubitCopy, "a qubit cannot be assigned: a quantum state cannot be copied (no-cloning); apply gates "
+                             "to it instead");
+                    expr(kids[1]);
+                    return;
+                }
                 store(kids[0], expr(kids[1]));
                 return;
             }
@@ -800,6 +855,14 @@ namespace {
         vector<TypeId> types;
         for (uint32_t v : values) types.push_back(expr(v));
         if (context.function == NoNode || values.empty()) return;  // outside a function (reported with the names)
+        for (TypeId t : types)
+        {
+            if (t == Qubit)
+            {
+                error(n, DiagCode::QubitNotSupported, "a qubit cannot be returned from a function yet: apply gates to it where it is allocated");
+                return;
+            }
+        }
         Signature& sig = signature(context.function, context.method, context.instance);
         const string& f = context.label;
         for (size_t i = 0; i < types.size() && sig.inferred; i++)  // a written struct return is reported with the type
@@ -1000,6 +1063,7 @@ namespace {
             return Bool;
         }
         if (t == Unknown || t == Int || t == Float || t == Double || t == Tensor) return t;  // -x
+        if (kind(t) == TypeKind::Block && element(t) != Bool) return t;
         error(n, DiagCode::OperandType, "unary '-' needs a number, got " + name(t));
         return Unknown;
     }
@@ -1009,6 +1073,7 @@ namespace {
     // string on the left of + concatenates. A Tensor on either side, or @, is a tensor operation.
     TypeId Typer::binary(uint32_t n, TokenType op, TypeId lt, TypeId rt)
     {
+        if (kind(lt) == TypeKind::Block || kind(rt) == TypeKind::Block) return block_binary(n, op, lt, rt);
         switch (op)
         {
             case AND:
@@ -1159,6 +1224,8 @@ namespace {
                         return Unknown;
                     }
                     if (types.size() != 1) error(n, DiagCode::InvalidConversion, "'" + text(callee) + "(...)' converts one value");
+                    else if (kind(types[0]) == TypeKind::Block && in_kernel() && t != Double)  // a block, lane by lane
+                        return block_of(t);
                     else if (!is_number(types[0]) && types[0] != Unknown)
                     {
                         error(n, DiagCode::InvalidConversion, "'" + text(callee) + "(...)' converts a number, not " + a_name(types[0]));
@@ -1187,7 +1254,14 @@ namespace {
         const Entity& ent = out.entities[e];
         switch (ent.kind)
         {
-            case EntityKind::Function:      return call_function(n, ent.decl, text(callee), types);
+            case EntityKind::Function:
+                if (is_kernel(ent.decl))
+                {
+                    error(n, DiagCode::NotLowered, "'" + text(callee) + "' is a @kernel: it is launched on a GPU, not called "
+                             "(nova-compile --emit=ttir compiles it; docs/KERNELS.md)");
+                    return Unknown;
+                }
+                return call_function(n, ent.decl, text(callee), types);
             case EntityKind::Builtin:       return call_builtin(n, text(callee), args, types);
             case EntityKind::Struct:        // Point(1, 2): one value per field, in order
             {
@@ -1240,6 +1314,15 @@ namespace {
     // f(args). A generic function's call uses the copy for its argument types, made and checked the first time.
     TypeId Typer::call_function(uint32_t n, uint32_t fn, const string& f, const vector<TypeId>& args)
     {
+        for (TypeId a : args)
+        {
+            if (a == Qubit)
+            {
+                error(n, DiagCode::QubitNotSupported, "a qubit cannot be passed to a function yet (only to the qpu gates): a function gets a copy "
+                         "of a value, and a quantum state cannot be copied");
+                return Unknown;
+            }
+        }
         Signature sig = signature(fn, false);  // a copy: checking the callee below adds signatures
         if (args.size() != sig.params.size())
         {
@@ -1300,6 +1383,8 @@ namespace {
             case TEN_GET:                                   lo = 2; hi = R + 1; break;
             case TEN_SET:                                   lo = 3; hi = R + 2; break;
             case TEN_RESHAPE:                               lo = 2; hi = R + 1; break;
+            case TEN_VDB_SEARCH:                            lo = 3; hi = 4; break;  // ef optional
+            case TEN_VDB_SEARCH_TAGGED:                     lo = 4; hi = 5; break;
             default: break;
         }
         if (lo >= 0 && ((int)types.size() < lo || (int)types.size() > hi))
@@ -1313,6 +1398,7 @@ namespace {
         if (TENSOR_VOID_OPS.count(op)) return Unknown;
         if (TENSOR_DOUBLE_OPS.count(op)) return Double;
         if (TENSOR_INT_OPS.count(op)) return Int;
+        if (TENSOR_STRING_OPS.count(op)) return String;
         return Tensor;
     }
 
@@ -1331,12 +1417,284 @@ namespace {
         return Unknown;
     }
 
+    // Quantum circuits (docs/QUANTUM.md). qpu.alloc() gives a fresh qubit, |0>. A gate changes the qubits it is given,
+    // in place, as Python libraries write it: qpu.h(q), qpu.x(q), qpu.y(q), qpu.z(q), qpu.s(q), qpu.t(q); with an angle
+    // in radians, qpu.rx(q, a), qpu.ry(q, a), qpu.rz(q, a); on two qubits, qpu.cx(a, b), qpu.cz(a, b), qpu.swap(a, b)
+    // and qpu.cp(a, b, angle). qpu.measure(q) gives a bool; qpu.probs(a, b, ...) prints the probability of each basis
+    // state of up to 12 qubits. qpu.expect(q) gives the expectation of Z on q, a double, exactly (the simulator's
+    // state); qpu.gradient(f(x, ...)) the derivative of f's double with respect to its first argument, by the
+    // parameter-shift rule (docs/QUANTUM_MACHINE.md, QM5). A gate's qubits must be variables, all different: lowering gives each variable the
+    // gate's new value (an SSA value of !qnova.qubit), so a qubit variable is a wire of the circuit.
+    TypeId Typer::call_qpu(uint32_t n, const string& method, const vector<uint32_t>& args)
+    {
+        static const map<string, pair<size_t, size_t>> gates = {  // qubits, then angles
+            {"h", {1, 0}},  {"x", {1, 0}},  {"y", {1, 0}},  {"z", {1, 0}},    {"s", {1, 0}},  {"t", {1, 0}},
+            {"rx", {1, 1}}, {"ry", {1, 1}}, {"rz", {1, 1}}, {"cx", {2, 0}},   {"cz", {2, 0}}, {"swap", {2, 0}},
+            {"cp", {2, 1}}, {"measure", {1, 0}}, {"expect", {1, 0}},
+        };
+        vector<TypeId> types;
+        for (uint32_t a : args) types.push_back(expr(a));
+        string label = "'qpu." + method + "'";
+        size_t qubits = 0, angles = 0;
+        if (method == "alloc")
+        {
+            if (!args.empty()) error(n, DiagCode::ArgumentCount, label + " takes no arguments");
+            return Qubit;
+        }
+        if (method == "gradient")
+        {
+            if (args.size() != 1)
+                error(n, DiagCode::ArgumentCount, label + " takes one call, such as qpu.gradient(energy(theta))");
+            else if (tree.kind(args[0]) != NodeKind::Call || (types[0] != Double && types[0] != Unknown))
+                error(args[0], DiagCode::ArgumentType,
+                      "argument 1 of " + label + " expects a call of a function that returns a double, such as "
+                      "energy(theta), whose derivative in its first argument it gives");
+            return Double;
+        }
+        if (method == "probs")
+        {
+            qubits = args.size();
+            if (qubits == 0 || qubits > 12) error(n, DiagCode::ArgumentCount, label + " takes 1 to 12 qubits, not " + to_string(qubits));
+        }
+        else
+        {
+            auto it = gates.find(method);
+            if (it == gates.end())
+            {
+                error(n, DiagCode::NoMethod, "unknown qpu method: qpu." + method + "() (gates: h, x, y, z, s, t, rx, ry, rz, cx, cz, cp, "
+                         "swap; and alloc, measure, expect, probs, gradient)");
+                return Unknown;
+            }
+            qubits = it->second.first;
+            angles = it->second.second;
+            if (args.size() != qubits + angles)
+            {
+                error(n, DiagCode::ArgumentCount, label + " expects " + to_string(qubits + angles) + " argument(s) but got " +
+                         to_string(args.size()));
+                return method == "measure" ? Bool : method == "expect" ? Double : Unknown;
+            }
+        }
+        set<uint32_t> seen;
+        for (size_t i = 0; i < args.size(); i++)
+        {
+            string which = "argument " + to_string(i + 1) + " of " + label;
+            if (i >= qubits)
+            {
+                if (!is_number(types[i]) && types[i] != Unknown)
+                    error(args[i], DiagCode::ArgumentType, which + " expects an angle in radians, a number, but got " + name(types[i]));
+            }
+            else if (types[i] != Qubit && types[i] != Unknown)
+                error(args[i], DiagCode::ArgumentType, which + " expects a qubit but got " + name(types[i]));
+            else if (tree.kind(args[i]) != NodeKind::Name)
+                error(args[i], DiagCode::QubitCopy, label + " takes qubit variables: the gate changes the qubit each one holds");
+            else if (!seen.insert(out.refs[args[i]]).second)
+                error(args[i], DiagCode::QubitCopy, label + " is given the same qubit twice");
+        }
+        return method == "measure" ? Bool : method == "expect" ? Double : Unknown;
+    }
+
+    // A block with a block or a number, elementwise (a number is the same in every lane): + - * / % on numbers of one
+    // kind, int with int or float with float; comparisons give Block<bool>; and, or on Block<bool>
+    TypeId Typer::block_binary(uint32_t n, TokenType op, TypeId lt, TypeId rt)
+    {
+        // A number is the same in every lane; a double (a literal such as 1.0) is a float in a kernel, which computes in f32
+        TypeId le = element(lt) == Double ? Float : element(lt), re = element(rt) == Double ? Float : element(rt);
+        if (le == Unknown || re == Unknown) return Unknown;
+        string what = "'" + name(lt) + "' and '" + name(rt) + "'";
+        switch (op)
+        {
+            case AND:
+            case OR:
+                if (le != Bool || re != Bool) error(n, DiagCode::OperandType, "and / or on blocks need Block<bool>, not " + what);
+                return block_of(Bool);
+            case EQEQ: case NOTEQUAL: case LESS: case GREATER: case LESSEQ: case GREATEREQ:
+                if (le != re || le == Bool) error(n, DiagCode::OperandType, "a block comparison needs numbers of one kind, not " + what);
+                return block_of(Bool);
+            case PLUS: case MINUS: case MULT: case DIV: case MOD:
+                if (le != re || (le != Int && le != Float))
+                {
+                    error(n, DiagCode::OperandType, "block arithmetic needs int with int or float with float, not " + what +
+                             " (convert with float(x))");
+                    return Unknown;
+                }
+                if (op == MOD && le != Int) error(n, DiagCode::OperandType, "% on blocks needs Block<int>");
+                return block_of(le);
+            default:
+                error(n, DiagCode::OperandType, "this operator does not apply to blocks (" + what + ")");
+                return Unknown;
+        }
+    }
+
+    // GPU kernels (docs/KERNELS.md), in a @kernel function only: tile.program_id(axis), the block's index on the launch
+    // grid (axis 0, 1 or 2); tile.arange(start, end), the ints start..end-1 as a block (constants, end - start a power
+    // of two, as Triton's); tile.load(x, offsets[, mask]), the floats of a Tensor parameter at the offsets, 0 where the
+    // mask is false; tile.store(x, offsets, values[, mask]). 2D blocks (D2): tile.column(b) and tile.row(b) make a 1D
+    // block N x 1 or 1 x N, and blocks of those shapes broadcast against each other to N x M; tile.zeros(m, n) is a
+    // block of zeros; tile.dot(a, b, acc) is acc + a @ b on blocks (exact f32), tile.dot_tf32 the same on tensor cores, tile.dot_tf32x3 on tensor cores in three products, close to f32.
+    // For softmax (D3): tile.max(b, axis) and tile.sum(b, axis) reduce a Block<float> along an axis; tile.exp(b) and
+    // tile.maximum(a, b) are elementwise; tile.where(mask, a, b) takes a where the mask is true and b elsewhere. For a
+    // paged KV cache (D4): tile.load_int(x, offsets[, mask]) reads a Tensor parameter's memory as int32 (a block table).
+    // For bf16 weights (L7): tile.load_bf16(x, offsets[, mask]) reads it as bf16, widened to f32 for the arithmetic
+    TypeId Typer::call_tile(uint32_t n, const string& method, const vector<uint32_t>& args)
+    {
+        vector<TypeId> types;
+        for (uint32_t a : args) types.push_back(expr(a));
+        string label = "'tile." + method + "'";
+        if (!in_kernel())
+        {
+            error(n, DiagCode::NotLowered, label + " is for @kernel functions, which run on a GPU (docs/KERNELS.md)");
+            return Unknown;
+        }
+        auto literal = [&](size_t i) { return tree.kind(args[i]) == NodeKind::IntLiteral; };
+        auto want = [&](size_t i, TypeId t, const string& what) {
+            if (i < types.size() && types[i] != t && types[i] != Unknown)
+                error(args[i], DiagCode::ArgumentType, "argument " + to_string(i + 1) + " of " + label + " expects " + what +
+                         ", not " + name(types[i]));
+        };
+        auto count = [&](size_t least, size_t most) {
+            if (args.size() >= least && args.size() <= most) return true;
+            error(n, DiagCode::ArgumentCount, label + " takes " + to_string(least) + (least == most ? "" : " or " + to_string(most)) +
+                     " arguments, not " + to_string(args.size()));
+            return false;
+        };
+        auto pointer = [&](size_t i) {
+            if (types[i] != Tensor && types[i] != Unknown)
+                error(args[i], DiagCode::ArgumentType, "argument 1 of " + label + " expects a Tensor parameter of the kernel, not " +
+                         name(types[i]));
+            else if (tree.kind(args[i]) != NodeKind::Name)
+                error(args[i], DiagCode::ArgumentType, "argument 1 of " + label + " is a Tensor parameter of the kernel, by name");
+        };
+        if (method == "program_id")
+        {
+            if (count(1, 1) && !literal(0)) error(args[0], DiagCode::ArgumentType, label + " takes the axis as a number: 0, 1 or 2");
+            return Int;
+        }
+        if (method == "arange")
+        {
+            if (count(2, 2) && (!literal(0) || !literal(1)))
+                error(n, DiagCode::ArgumentType, label + " takes constant bounds, such as tile.arange(0, 1024): a block's size is fixed");
+            return block_of(Int);
+        }
+        if (method == "load")
+        {
+            if (count(2, 3))
+            {
+                pointer(0);
+                want(1, block_of(Int), "the offsets, a Block<int>");
+                want(2, block_of(Bool), "the mask, a Block<bool>");
+            }
+            return block_of(Float);
+        }
+        if (method == "load_bf16")  // a Tensor parameter's memory read as bf16, each widened to f32: bf16 weights (L7)
+        {
+            if (count(2, 3))
+            {
+                pointer(0);
+                want(1, block_of(Int), "the offsets, a Block<int>");
+                want(2, block_of(Bool), "the mask, a Block<bool>");
+            }
+            return block_of(Float);
+        }
+        if (method == "load_int")  // a Tensor parameter's memory read as int32: block tables, lengths (D4)
+        {
+            if (count(2, 3))
+            {
+                pointer(0);
+                want(1, block_of(Int), "the offsets, a Block<int>");
+                want(2, block_of(Bool), "the mask, a Block<bool>");
+            }
+            return block_of(Int);
+        }
+        if (method == "store")
+        {
+            if (count(3, 4))
+            {
+                pointer(0);
+                want(1, block_of(Int), "the offsets, a Block<int>");
+                want(2, block_of(Float), "the values, a Block<float>");
+                want(3, block_of(Bool), "the mask, a Block<bool>");
+            }
+            return Unknown;
+        }
+        if (method == "column" || method == "row")
+        {
+            if (count(1, 1) && kind(types[0]) != TypeKind::Block && types[0] != Unknown)
+                error(args[0], DiagCode::ArgumentType, label + " takes a block, not " + name(types[0]));
+            return types.empty() ? Unknown : types[0];
+        }
+        if (method == "zeros")
+        {
+            if (count(1, 2))
+                for (size_t i = 0; i < args.size(); i++)
+                    if (!literal(i)) error(args[i], DiagCode::ArgumentType, label + " takes constant sizes: a block's shape is fixed");
+            return block_of(Float);
+        }
+        if (method == "dot" || method == "dot_tf32" || method == "dot_tf32x3")
+        {
+            if (count(3, 3))
+                for (size_t i = 0; i < 3; i++) want(i, block_of(Float), "a Block<float>");
+            return block_of(Float);
+        }
+        auto floats = [&](size_t i) {  // a Block<float>, or a number (the same in every lane)
+            if (i < types.size() && types[i] != Unknown && element(types[i]) != Float && element(types[i]) != Double)
+                error(args[i], DiagCode::ArgumentType, "argument " + to_string(i + 1) + " of " + label +
+                         " expects floats, not " + name(types[i]));
+        };
+        if (method == "max" || method == "sum")
+        {
+            if (count(2, 2))
+            {
+                want(0, block_of(Float), "a Block<float>");
+                if (!literal(1)) error(args[1], DiagCode::ArgumentType, label + " takes the axis as a number: 0 or 1");
+            }
+            return block_of(Float);
+        }
+        if (method == "exp" || method == "sqrt")
+        {
+            if (count(1, 1)) want(0, block_of(Float), "a Block<float>");
+            return block_of(Float);
+        }
+        if (method == "trans")  // a 2-D block transposed, of the same element type (L8)
+        {
+            if (count(1, 1)) want(0, block_of(Float), "a Block<float>");
+            return block_of(Float);
+        }
+        if (method == "maximum")
+        {
+            if (count(2, 2)) floats(0), floats(1);
+            return block_of(Float);
+        }
+        if (method == "where")
+        {
+            if (count(3, 3))
+            {
+                want(0, block_of(Bool), "the mask, a Block<bool>");
+                floats(1), floats(2);
+            }
+            return block_of(Float);
+        }
+        error(n, DiagCode::NoMethod, "unknown tile method: tile." + method + "() (program_id, arange, load, store, column, row, "
+                 "zeros, dot, dot_tf32, dot_tf32x3, max, sum, exp, sqrt, maximum, where, load_int, load_bf16, trans)");
+        return Unknown;
+    }
+
+    bool Typer::qpu_alloc(uint32_t n)
+    {
+        if (n == NoNode || tree.kind(n) != NodeKind::Call) return false;
+        uint32_t callee = tree.children(n)[0];
+        if (tree.kind(callee) != NodeKind::Member) return false;
+        uint32_t base = tree.children(callee)[0];
+        return tree.kind(base) == NodeKind::Name && text(base) == "qpu" && text(callee) == "alloc";
+    }
+
     // hf.infer(model, input), hf.generate(model, prompt, max_tokens), hf.classify(model, text), hf.dataset(name, split),
     // hf.set_token(token); sol.finetune(model=, task=, dataset=, epochs=, lr=, batch_size=), sol.wait(job),
     // sol.predict(job, input), sol.save(job, path), sol.set_key(path). The values are strings, except max_tokens,
     // epochs, batch_size and lr: the instruction holds those, so they are numbers written out.
     TypeId Typer::call_module(uint32_t n, const string& module, const string& method, const vector<uint32_t>& args)
     {
+        if (module == "qpu") return call_qpu(n, method, args);
+        if (module == "tile") return call_tile(n, method, args);
         struct Method
         {
             const char* name;

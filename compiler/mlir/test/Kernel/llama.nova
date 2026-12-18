@@ -1,0 +1,70 @@
+# REQUIRES: triton, novalm
+# RUN: %llama_check --novalm %novalm --nova-compile nova-compile | FileCheck %s
+# RUN: %llama_check --novalm %novalm --nova-compile nova-compile --bf16 | FileCheck %s --check-prefix=BF16
+# RUN: rm -rf %t && mkdir -p %t
+# RUN: nova-compile %S/../../../../examples/kernels/llama.nova --emit=ttir --kernel=embed -o %t/embed.ttir
+# RUN: %compile_ttir %t/embed.ttir --out %t | FileCheck %s --check-prefix=TRITON-EMBED
+# RUN: nova-compile %S/../../../../examples/kernels/llama.nova --emit=ttir --kernel=norm_matvec -o %t/norm_matvec.ttir
+# RUN: %compile_ttir %t/norm_matvec.ttir --out %t | FileCheck %s --check-prefix=TRITON-NORM-MATVEC
+# RUN: nova-compile %S/../../../../examples/kernels/llama.nova --emit=ttir --kernel=matvec_head -o %t/matvec_head.ttir
+# RUN: %compile_ttir %t/matvec_head.ttir --out %t | FileCheck %s --check-prefix=TRITON-MATVEC-HEAD
+# RUN: nova-compile %S/../../../../examples/kernels/llama.nova --emit=ttir --kernel=matvec_bf16 -o %t/matvec_bf16.ttir
+# RUN: %compile_ttir %t/matvec_bf16.ttir --out %t | FileCheck %s --check-prefix=TRITON-MATVEC-BF16
+# RUN: nova-compile %S/../../../../examples/kernels/llama.nova --emit=ttir --kernel=matvec_add -o %t/matvec_add.ttir
+# RUN: %compile_ttir %t/matvec_add.ttir --out %t | FileCheck %s --check-prefix=TRITON-MATVEC-ADD
+# RUN: nova-compile %S/../../../../examples/kernels/llama.nova --emit=ttir --kernel=swiglu_matvec_add -o %t/swiglu_matvec_add.ttir
+# RUN: %compile_ttir %t/swiglu_matvec_add.ttir --out %t | FileCheck %s --check-prefix=TRITON-SWIGLU-MATVEC-ADD
+# RUN: nova-compile %S/../../../../examples/kernels/llama.nova --emit=ttir --kernel=rope_store -o %t/rope_store.ttir
+# RUN: %compile_ttir %t/rope_store.ttir --out %t | FileCheck %s --check-prefix=TRITON-ROPE-STORE
+# RUN: nova-compile %S/../../../../examples/kernels/llama.nova --emit=ttir --kernel=attend_split -o %t/attend_split.ttir
+# RUN: %compile_ttir %t/attend_split.ttir --out %t | FileCheck %s --check-prefix=TRITON-ATTEND
+# RUN: nova-compile %S/../../../../examples/kernels/llama.nova --emit=ttir --kernel=attend_combine -o %t/attend_combine.ttir
+# RUN: %compile_ttir %t/attend_combine.ttir --out %t | FileCheck %s --check-prefix=TRITON-COMBINE
+# RUN: nova-compile %S/../../../../examples/kernels/llama.nova --emit=ttir --kernel=argmax_blocks -o %t/argmax_blocks.ttir
+# RUN: %compile_ttir %t/argmax_blocks.ttir --out %t | FileCheck %s --check-prefix=TRITON-ARGMAX-BLOCKS
+# RUN: nova-compile %S/../../../../examples/kernels/llama.nova --emit=ttir --kernel=argmax_final -o %t/argmax_final.ttir
+# RUN: %compile_ttir %t/argmax_final.ttir --out %t | FileCheck %s --check-prefix=TRITON-ARGMAX-FINAL
+# RUN: nova-compile %S/../../../../examples/kernels/llama.nova --emit=ttir --kernel=advance -o %t/advance.ttir
+# RUN: %compile_ttir %t/advance.ttir --out %t | FileCheck %s --check-prefix=TRITON-ADVANCE
+# RUN: ls %t | FileCheck %s --check-prefix=CUBINS
+#
+# NovaLM's decode step as Nova kernels (examples/kernels/llama.nova; docs/KERNELS.md, L7), fused as NovaLM's GPU path
+# launches them (8 a layer: RMSNorm with q/k/v, RoPE with the paged KV write, attention in parts and their sum, the output projection into the
+# residual, RMSNorm once, gate/up, SwiGLU into the down projection), and the argmax on the device, run on the
+# CPU through their Triton IR (compiler/kernels/nova/llama_check.py), each position's logits against NovaLM's own
+# forward pass on its tiny model (head dimension 8, so the 64-wide blocks are masked).
+
+# CHECK: NovaLM's tiny model (2 layers, hidden 32, 4 heads on 2 KV heads of 8), f32 matrices: 8 tokens
+# CHECK: the same next token at 8 of 8 positions (the argmax kernel's too); 22 launches a token
+# CHECK: split attention, 300 of 300 positions in 10 parts
+# CHECK: split attention, 45 of 300 positions in 10 parts
+# CHECK: ok
+
+# The same with the matrices in bf16 (the *_bf16 kernels, tile.load_bf16) on the tiny model stored in bf16: the same
+# weights as NovaLM's, so the same logits
+# BF16: NovaLM's tiny model (2 layers, hidden 32, 4 heads on 2 KV heads of 8), bf16 matrices: 8 tokens
+# BF16: the same next token at 8 of 8 positions (the argmax kernel's too); 22 launches a token
+# BF16: ok
+# Every kernel through Triton's compiler to a cubin with its launch facts, as NovaLM's GPU forward pass loads them
+# TRITON-EMBED: sm_80: embed;
+# TRITON-NORM-MATVEC: sm_80: norm_matvec;
+# TRITON-MATVEC-HEAD: sm_80: matvec_head;
+# TRITON-MATVEC-BF16: sm_80: matvec_bf16;
+# TRITON-MATVEC-ADD: sm_80: matvec_add;
+# TRITON-SWIGLU-MATVEC-ADD: sm_80: swiglu_matvec_add;
+# TRITON-ROPE-STORE: sm_80: rope_store;
+# TRITON-ATTEND: sm_80: attend_split;
+# TRITON-COMBINE: sm_80: attend_combine;
+# TRITON-ARGMAX-BLOCKS: sm_80: argmax_blocks;
+# TRITON-ARGMAX-FINAL: sm_80: argmax_final;
+# TRITON-ADVANCE: sm_80: advance;
+# CUBINS: advance.cubin
+# CUBINS: advance.json
+# CUBINS: argmax_blocks.cubin
+# CUBINS: argmax_blocks.json
+# CUBINS: argmax_final.cubin
+# CUBINS: attend_combine.cubin
+# CUBINS: attend_combine.json
+# CUBINS: attend_split.cubin
+# CUBINS: attend_split.json
+# CUBINS: swiglu_matvec_add.cubin

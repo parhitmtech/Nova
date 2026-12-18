@@ -1,0 +1,23 @@
+# RUN: nova-compile %s -o %t.exe 2>&1 | FileCheck %s --check-prefix=WARN
+# RUN: not %t.exe 2>&1 | FileCheck %s
+# difftest: skip (the interpreter does not check @memory budgets)
+#
+# Budgets nest: inner's 1 MiB is within outer's 200 KiB only as far as outer's allows, so the tensor inner makes is
+# over outer's budget, not its own.
+
+# WARN: warning: cannot tell whether 'inner' fits
+# CHECK: budget-nested.nova:[[@LINE+3]]: runtime error[R0012]: the tensor made here needs 320000 bytes, with 0 in use since 'outer' was called: over its budget of 204800 bytes
+@memory(1 MiB)
+def inner(int n) -> double:
+    Tensor a = ones(n, n)
+    return a[0, 0]
+
+@memory(200 KiB)
+def outer(int n) -> double:
+    return inner(n)
+
+ignite:
+    int m = 0
+    for (int i = 0; i < 4; i += 1):
+        m += 50
+    print(outer(m))

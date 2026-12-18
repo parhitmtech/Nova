@@ -56,10 +56,38 @@ extern const map<string, TensorOp> TENSOR_OP_MAP = {
     {"tensor_grad", TEN_TENSOR_GRAD},
     {"zero_grad", TEN_ZERO_GRAD},
     {"grad_step", TEN_GRAD_STEP},
+    {"adam_step", TEN_ADAM_STEP},
+    {"shard", TEN_SHARD},
     {"tensor_live_count", TEN_LIVE_COUNT},
     {"tensor_rank", TEN_RANK},
     {"tensor_dim", TEN_DIM},
     {"tensor_reshape", TEN_RESHAPE},
+    // NovaDB: an index is an int handle (src/runtime/vdb.cc)
+    {"vdb_flat", TEN_VDB_FLAT},
+    {"vdb_hnsw", TEN_VDB_HNSW},
+    {"vdb_open", TEN_VDB_OPEN},
+    {"vdb_load", TEN_VDB_LOAD},
+    {"vdb_add", TEN_VDB_ADD},
+    {"vdb_search", TEN_VDB_SEARCH},
+    {"vdb_save", TEN_VDB_SAVE},
+    {"vdb_len", TEN_VDB_LEN},
+    {"vdb_free", TEN_VDB_FREE},
+    {"vdb_auto", TEN_VDB_AUTO},
+    {"vdb_budget", TEN_VDB_BUDGET},
+    {"vdb_bytes", TEN_VDB_BYTES},
+    {"vdb_delete", TEN_VDB_DELETE},
+    {"vdb_live", TEN_VDB_LIVE},
+    {"vdb_set_tag", TEN_VDB_SET_TAG},
+    {"vdb_search_tagged", TEN_VDB_SEARCH_TAGGED},
+    {"vdb_quantize", TEN_VDB_QUANTIZE},
+    // NovaLM: a model is an int handle (src/runtime/lm.cc)
+    {"lm_open", TEN_LM_OPEN},
+    {"lm_generate", TEN_LM_GENERATE},
+    {"lm_embed", TEN_LM_EMBED},
+    {"lm_tokens", TEN_LM_TOKENS},
+    {"lm_budget_tokens", TEN_LM_BUDGET},
+    {"lm_free", TEN_LM_FREE},
+    {"lm_write_tiny", TEN_LM_TINY},
     // short names
     {"zeros", TEN_ZEROS},
     {"ones", TEN_ONES},
@@ -73,7 +101,9 @@ extern const set<TensorOp> TENSOR_VOID_OPS = {
     TEN_SET, TEN_PRINT, TEN_SET_ROW, 
     TEN_PROGRESS_UPDATE, TEN_PROGRESS_DONE,
     TEN_REQUIRES_GRAD, TEN_BACKWARD, TEN_ZERO_GRAD,
-    TEN_GRAD_STEP  // updates the tensor in place; used as a statement
+    TEN_GRAD_STEP, TEN_ADAM_STEP, // update the tensor in place; used as statements
+    TEN_VDB_SAVE, TEN_VDB_FREE, TEN_LM_FREE, TEN_LM_TINY,
+    TEN_VDB_BUDGET, TEN_VDB_DELETE, TEN_VDB_SET_TAG, TEN_VDB_QUANTIZE
 };
 
 // ops that return a plain int (a size, a random int, a progress-bar id), not a tensor handle.
@@ -81,7 +111,15 @@ extern const set<TensorOp> TENSOR_VOID_OPS = {
 // number 4 as if it were handle 4.
 extern const set<TensorOp> TENSOR_INT_OPS = {
     TEN_ROWS, TEN_COLS, TEN_RAND_INT, TEN_PROGRESS_BAR, TEN_LIVE_COUNT,
-    TEN_RANK, TEN_DIM
+    TEN_RANK, TEN_DIM,
+    TEN_VDB_FLAT, TEN_VDB_HNSW, TEN_VDB_OPEN, TEN_VDB_LOAD, TEN_VDB_ADD, TEN_VDB_LEN,  // a NovaDB handle, an id, a count
+    TEN_LM_OPEN, TEN_LM_TOKENS, TEN_LM_BUDGET,  // a NovaLM handle, counts
+    TEN_VDB_AUTO, TEN_VDB_LIVE
+};
+
+// ops that return a string (its index in strMem)
+extern const set<TensorOp> TENSOR_STRING_OPS = {
+    TEN_LM_GENERATE
 };
 
 // ops that return a scalar double (pushed to dmem, result is a dslot index), as opposed to a 
@@ -89,7 +127,7 @@ extern const set<TensorOp> TENSOR_INT_OPS = {
 // return a tensor handle (1x1), in both grad and non-grad mode, so their type doesn't depend on
 // a runtime flag.
 extern const set<TensorOp> TENSOR_DOUBLE_OPS = {
-    TEN_SUM, TEN_MEAN, TEN_MAX, TEN_GET, CON_GET_D, CON_POP_D, CON_MIN_D, CON_MAX_D, CON_SUM_D, OBJ_GET_D
+    TEN_SUM, TEN_MEAN, TEN_MAX, TEN_GET, TEN_VDB_BYTES, CON_GET_D, CON_POP_D, CON_MIN_D, CON_MAX_D, CON_SUM_D, OBJ_GET_D
 };
 
 // What each argument of a tensor built-in must be: 'T' a Tensor, 'n' a number (int, float, double
@@ -106,7 +144,7 @@ const char* tensor_op_signature(TensorOp op)
         case TEN_MATMUL: case TEN_ADD: case TEN_SUB: case TEN_MUL: case TEN_DIV:
         case TEN_MSE_LOSS: case TEN_MSE_GRAD: case TEN_BCE_GRAD:
         case TEN_CE_LOSS: case TEN_CE_GRAD:                       return "TT";
-        case TEN_SCALE: case TEN_GET_ROW: case TEN_GRAD_STEP: case TEN_ADD_SCALAR:
+        case TEN_SCALE: case TEN_GET_ROW: case TEN_GRAD_STEP: case TEN_ADAM_STEP: case TEN_ADD_SCALAR: case TEN_SHARD:
         case TEN_DIM:                                             return "Tn";
         case TEN_CLIP: case TEN_SLICE_ROWS:                       return "Tnn";
         case TEN_SET_ROW:                                         return "TnT";
@@ -114,6 +152,23 @@ const char* tensor_op_signature(TensorOp op)
         case TEN_PROGRESS_UPDATE:                                 return "nnn";
         case TEN_PROGRESS_DONE:                                   return "n";
         case TEN_LIVE_COUNT:                                      return "";
+        case TEN_VDB_FLAT: case TEN_VDB_HNSW:                     return "ns";
+        case TEN_VDB_OPEN: case TEN_VDB_LOAD:                     return "s";
+        case TEN_VDB_ADD:                                         return "nT";
+        case TEN_VDB_SEARCH:                                      return "nTn*";  // k, then ef if given
+        case TEN_VDB_SAVE:                                        return "ns";
+        case TEN_VDB_LEN: case TEN_VDB_FREE:                      return "n";
+        case TEN_LM_OPEN:                                         return "s";
+        case TEN_VDB_AUTO:                                        return "nsnn";
+        case TEN_VDB_BUDGET: case TEN_VDB_DELETE:                 return "nn";
+        case TEN_VDB_BYTES: case TEN_VDB_LIVE: case TEN_VDB_QUANTIZE: return "n";
+        case TEN_VDB_SET_TAG:                                     return "nnn";
+        case TEN_VDB_SEARCH_TAGGED:                               return "nTnn*";  // k, tag, then ef if given
+        case TEN_LM_GENERATE:                                     return "nsn";
+        case TEN_LM_EMBED: case TEN_LM_TOKENS:                    return "ns";
+        case TEN_LM_BUDGET:                                       return "nn";
+        case TEN_LM_FREE:                                         return "n";
+        case TEN_LM_TINY:                                         return "sn";
         case CON_VEC_NEW: case CON_MAP_NEW: case CON_PUSH: case CON_POP: case CON_POP_D: case CON_GET:
         case CON_GET_D: case CON_SET: case CON_SIZE: case CON_HAS: case CON_REMOVE: case CON_CLEAR:
         case CON_SORT: case CON_REVERSE: case CON_CONTAINS: case CON_INDEX_OF: case CON_BSEARCH: case CON_MIN: case CON_MIN_D: case CON_MAX: case CON_MAX_D: case CON_SUM: case CON_SUM_D:

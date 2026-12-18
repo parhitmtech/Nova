@@ -1,0 +1,25 @@
+# RUN: nova-compile %s --memory-budget=300KiB --run 2>&1 | FileCheck %s
+# RUN: not nova-compile %s --memory-budget=200KiB --run 2>&1 | FileCheck %s --check-prefix=OVER
+# RUN: nova-compile %s --memory-budget=320000 --run 2>&1 | FileCheck %s --check-prefix=FITS
+#
+# Over its budget, a program is made to fit where it can: the peak (320000 bytes, at line 24) holds w, made at line 20,
+# and line 24 does not use it, so w is made again at line 25 instead of being held. The answers are the same. When that
+# is not enough, the budget is still an error; when the program fits, nothing changes.
+
+# CHECK: recompute.nova:25:{{[0-9]+}}: remark: the tensor of line 20, 80000 bytes (78.1 KiB), is made again here, so it is not held at line 24
+# CHECK: 200.000000
+# CHECK-NEXT: 400.000000
+# CHECK-NEXT: 300.000000
+# OVER: remark: the tensor of line 20
+# OVER: error: the program can need 240000 bytes (234.4 KiB) here, over its budget of 204800 bytes (200.0 KiB)
+# OVER-NOT: 200.000000
+# FITS-NOT: remark
+# FITS: 200.000000
+
+ignite:
+    Tensor w = ones(100, 100)
+    Tensor h = w * 2.0
+    print(tensor_sum_rows(h)[0, 0])
+    Tensor g = w + 1.0
+    print(tensor_sum_rows(g * g)[0, 0])
+    print(tensor_sum_rows(h + w)[0, 0])

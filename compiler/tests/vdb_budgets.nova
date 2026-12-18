@@ -1,0 +1,43 @@
+# NovaDB V4 and V5 from Nova: an index chosen by cost, a memory budget, deletes, tags and quantization (an add past
+# the budget is vdb_over_budget's)
+ignite:
+    # few vectors and queries: the exact index (vdb_live, vdb_bytes); many of both: HNSW, which costs fewer distances
+    int small = vdb_auto(4, "l2", 100, 10)
+    int large = vdb_auto(4, "l2", 1000000, 1000000)
+    Tensor v = zeros(1, 4)
+    print(vdb_add(small, v), vdb_add(large, v), vdb_live(small))
+    vdb_free(small)
+    vdb_free(large)
+
+    # 40 points along a line, half of them tagged 1
+    int db = vdb_hnsw(4, "l2")
+    double x = 0.0
+    for (int i = 0; i < 40; i += 1):
+        Tensor p = zeros(1, 4)
+        p[0, 0] = x
+        int id = vdb_add(db, p)
+        vdb_set_tag(db, id, i % 2)
+        x = x + 1.0
+    Tensor q = zeros(1, 4)
+    q[0, 0] = 10.2
+    Tensor near = vdb_search(db, q, 2)
+    print(near[0, 0], near[1, 0])
+    vdb_delete(db, 10)
+    Tensor after = vdb_search(db, q, 2)
+    print(after[0, 0], after[1, 0], vdb_live(db))
+    Tensor odd = vdb_search_tagged(db, q, 2, 1)
+    print(odd[0, 0], odd[1, 0])
+
+    # quantized: a quarter of the vectors' bytes, the same nearest vector
+    double before = vdb_bytes(db)
+    vdb_quantize(db)
+    double quantized = vdb_bytes(db)
+    print(quantized < before)
+    Tensor still = vdb_search(db, q, 1)
+    print(still[0, 0])
+    vdb_free(db)
+
+    # a budget of two vectors of 4 (16 bytes, a deleted flag and a tag each): both fit
+    int capped = vdb_flat(4, "l2")
+    vdb_budget(capped, 42)
+    print(vdb_add(capped, v), vdb_add(capped, v), vdb_bytes(capped))

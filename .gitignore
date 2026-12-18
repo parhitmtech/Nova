@@ -62,3 +62,8 @@ Project Goals.txt
 
 # VS Code extension packages (built by npm run package; published by the release workflow)
 *.vsix
+
+# Index files the vdb tests write (compiler/tests/vdb.nova)
+*.nvdb
+# Model files the lm tests write (compiler/tests/lm*.nova)
+*.nvw

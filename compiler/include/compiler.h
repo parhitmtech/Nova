@@ -110,12 +110,40 @@ enum TensorOp {
     TEN_TENSOR_GRAD,  // tensor_grad(t) -> handle
     TEN_ZERO_GRAD,  // zero_grad(t) -> void
     TEN_GRAD_STEP,  // grad_step(t, lr) -> void (updates t in place, clears its grad)
+    TEN_ADAM_STEP,  // adam_step(t, lr) -> void: an Adam step in place (its two moments kept per tensor), clears its grad
+    TEN_SHARD,      // shard(t, dim) -> handle: a copy of t, which nova-compile --tensor-parallel splits along dim over ranks
     TEN_LIVE_COUNT, // tensor_live_count() -> int: tensors not yet freed (for leak tests)
     TEN_RANK,  // tensor_rank(t) -> int: number of dimensions
     TEN_DIM,  // tensor_dim(t, i) -> int: size of dimension i (0 = outermost)
     TEN_RESHAPE,  // tensor_reshape(t, d0, d1, ...) -> handle; one dimension may be -1 (inferred)
     TEN_ADD_SCALAR, // t + k: k added to every element (also t - k, k + t, k - t via the parser)
     TEN_DIV,   // a / b element-wise, same shape
+    // NovaDB, the vector database (src/runtime/vdb.cc). An index is an int handle.
+    TEN_VDB_FLAT,    // vdb_flat(dim, metric) -> handle: an exact index; metric "l2", "ip" or "cosine"
+    TEN_VDB_HNSW,    // vdb_hnsw(dim, metric) -> handle: an HNSW index
+    TEN_VDB_OPEN,    // vdb_open(path) -> handle: an index file, mapped read-only
+    TEN_VDB_LOAD,    // vdb_load(path) -> handle: an index file read into memory, to add to
+    TEN_VDB_ADD,     // vdb_add(db, v) -> int: v's id
+    TEN_VDB_SEARCH,  // vdb_search(db, q, k[, ef]) -> k x 2 tensor: each row an id and its distance, nearest first
+    TEN_VDB_SAVE,    // vdb_save(db, path) -> void
+    TEN_VDB_LEN,     // vdb_len(db) -> int
+    TEN_VDB_FREE,    // vdb_free(db) -> void
+    TEN_VDB_AUTO,    // vdb_auto(dim, metric, vectors, queries) -> handle: flat or HNSW, whichever costs less (NovaDB V4)
+    TEN_VDB_BUDGET,  // vdb_budget(db, bytes) -> void: an add past it is an error
+    TEN_VDB_BYTES,   // vdb_bytes(db) -> double: the bytes the index holds
+    TEN_VDB_DELETE,  // vdb_delete(db, id) -> void (NovaDB V5)
+    TEN_VDB_LIVE,    // vdb_live(db) -> int: the vectors not deleted
+    TEN_VDB_SET_TAG, // vdb_set_tag(db, id, tag) -> void
+    TEN_VDB_SEARCH_TAGGED,  // vdb_search_tagged(db, q, k, tag[, ef]) -> k x 2 tensor, among one tag's vectors
+    TEN_VDB_QUANTIZE,       // vdb_quantize(db) -> void: one byte an element
+    // NovaLM, language models (src/runtime/lm.cc). A model is an int handle.
+    TEN_LM_OPEN,      // lm_open(path) -> handle: a .nvw weights file, mapped
+    TEN_LM_GENERATE,  // lm_generate(lm, prompt, max_tokens) -> string: the greedy continuation
+    TEN_LM_EMBED,     // lm_embed(lm, text) -> 1 x hidden tensor: the mean of its final hidden states, unit length
+    TEN_LM_TOKENS,    // lm_tokens(lm, text) -> int: how many tokens the text is
+    TEN_LM_BUDGET,    // lm_budget_tokens(lm, bytes) -> int: the tokens of keys and values a budget holds beside the weights
+    TEN_LM_FREE,      // lm_free(lm) -> void
+    TEN_LM_TINY,      // lm_write_tiny(path, seed) -> void: a tiny random model, for tests and examples
     // Built-in containers (src/runtime/interp_containers.cc). Argument 0 is the container handle.
     CON_VEC_NEW,  // vector<T>(): args T -> handle
     CON_MAP_NEW,  // map<K, V>(): args K, V -> handle

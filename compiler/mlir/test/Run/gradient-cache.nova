@@ -1,0 +1,72 @@
+# RUN: nova-compile %s -o %t.exe
+# RUN: env NOVA_Q_CACHE_STATS=1 %t.exe 2>&1 | FileCheck %s --check-prefixes=CHECK,CACHED
+# RUN: env NOVA_Q_CACHE=0 NOVA_Q_CACHE_STATS=1 %t.exe 2>&1 | FileCheck %s --check-prefixes=CHECK,PLAIN
+#
+# The prefix cache of a gradient's runs (docs/QUANTUM_MACHINE.md, QM5): an ansatz of 8 qubits, 3 layers of ry whose
+# angles all depend on x, cx between layers, so 24 shiftable gates and 48 runs. Run k resumes from the state kept
+# before gate k, which every run of a later gate shares; the gradient is the same with the cache and without.
+
+def ansatz(double x) -> double:
+    qubit q0 = qpu.alloc()
+    qubit q1 = qpu.alloc()
+    qubit q2 = qpu.alloc()
+    qubit q3 = qpu.alloc()
+    qubit q4 = qpu.alloc()
+    qubit q5 = qpu.alloc()
+    qubit q6 = qpu.alloc()
+    qubit q7 = qpu.alloc()
+    qpu.ry(q0, x * 0.1)
+    qpu.ry(q1, x * 0.2)
+    qpu.ry(q2, x * 0.3)
+    qpu.ry(q3, x * 0.4)
+    qpu.ry(q4, x * 0.5)
+    qpu.ry(q5, x * 0.6)
+    qpu.ry(q6, x * 0.7)
+    qpu.ry(q7, x * 0.8)
+    qpu.cx(q0, q1)
+    qpu.cx(q1, q2)
+    qpu.cx(q2, q3)
+    qpu.cx(q3, q4)
+    qpu.cx(q4, q5)
+    qpu.cx(q5, q6)
+    qpu.cx(q6, q7)
+    qpu.ry(q0, x * 0.9)
+    qpu.ry(q1, x * 1.0)
+    qpu.ry(q2, x * 1.1)
+    qpu.ry(q3, x * 1.2)
+    qpu.ry(q4, x * 1.3)
+    qpu.ry(q5, x * 1.4)
+    qpu.ry(q6, x * 1.5)
+    qpu.ry(q7, x * 1.6)
+    qpu.cx(q0, q1)
+    qpu.cx(q1, q2)
+    qpu.cx(q2, q3)
+    qpu.cx(q3, q4)
+    qpu.cx(q4, q5)
+    qpu.cx(q5, q6)
+    qpu.cx(q6, q7)
+    qpu.ry(q0, x * 1.7)
+    qpu.ry(q1, x * 1.8)
+    qpu.ry(q2, x * 1.9)
+    qpu.ry(q3, x * 2.0)
+    qpu.ry(q4, x * 2.1)
+    qpu.ry(q5, x * 2.2)
+    qpu.ry(q6, x * 2.3)
+    qpu.ry(q7, x * 2.4)
+    qpu.cx(q0, q1)
+    qpu.cx(q1, q2)
+    qpu.cx(q2, q3)
+    qpu.cx(q3, q4)
+    qpu.cx(q4, q5)
+    qpu.cx(q5, q6)
+    qpu.cx(q6, q7)
+    return qpu.expect(q7)
+
+ignite:
+    # CHECK: [[G:-?[0-9]+\.[0-9]+]]
+    # CHECK-NEXT: [[G]]
+    print(qpu.gradient(ansatz(0.3)))
+    double h = 0.00001
+    print((ansatz(0.3 + h) - ansatz(0.3 - h)) / (2.0 * h))
+    # PLAIN: nova: gradient prefix cache: {{[0-9]+}} gate applications, 0 skipped
+    # CACHED: nova: gradient prefix cache: {{[0-9]+}} gate applications, {{[1-9][0-9]*}} skipped

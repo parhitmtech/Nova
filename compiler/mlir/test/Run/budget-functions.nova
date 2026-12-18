@@ -1,0 +1,26 @@
+# RUN: not nova-compile %s -o %t.exe 2>&1 | FileCheck %s
+#
+# A function's own budget, @memory: an error at the peak of the call that can need more, whatever --memory-budget
+# says. A function within its budget gets nothing.
+
+# CHECK-NOT: 'small'
+# CHECK: budget-functions.nova:[[@LINE+9]]:{{.*}}: error: 'train' can need 320000 bytes (312.5 KiB) here, over its budget of 307200 bytes (300.0 KiB)
+# CHECK: budget-functions.nova:[[@LINE+17]]:{{.*}}: note: in this call of 'train'
+# CHECK: note: 80000 bytes (78.1 KiB) of it is this tensor
+# CHECK-NOT: 'small'
+@memory(300 KiB)
+def train(int steps) -> double:
+    Tensor w = ones(100, 100)
+    Tensor g = ones(100, 100)
+    for (int i = 0; i < steps; i += 1):
+        w = w - g * 0.01
+    return w[0, 0]
+
+@memory(1 KiB)
+def small(Tensor t) -> double:
+    Tensor u = t * 2.0
+    return u[0, 0]
+
+ignite:
+    print(train(50))
+    print(small(ones(10, 10)))

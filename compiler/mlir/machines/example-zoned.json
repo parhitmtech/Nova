@@ -1,0 +1,14 @@
+{
+  "name": "example-zoned",
+  "grid": {"width": 16, "height": 12},
+  "zones": [
+    {"name": "storage", "rows": [0, 5]},
+    {"name": "entangling", "rows": [7, 9], "rydberg": true},
+    {"name": "readout", "rows": [11, 11]}
+  ],
+  "interaction_radius": 1,
+  "blockade_radius": 2,
+  "aod": {"max_rows": 16, "max_cols": 16, "move_site_ns": 7300, "pickup_ns": 15000},
+  "time_ns": {"raman_pi": 1000, "shift_pi": 500, "rydberg": 400, "measure": 1000000},
+  "fidelity": {"one_qubit": 0.9995, "cz": 0.995, "move": 0.999, "measure": 0.99, "t2_s": 1.0}
+}

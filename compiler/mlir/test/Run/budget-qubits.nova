@@ -1,0 +1,25 @@
+# RUN: nova-compile %s --memory-budget=30MiB --logical --run | FileCheck %s --check-prefix=FITS
+# RUN: not nova-compile %s --memory-budget=20MiB --logical -o %t.exe 2>&1 | FileCheck %s --check-prefix=BOTH
+# RUN: not nova-compile %s --memory-budget=10MiB --logical -o %t.exe 2>&1 | FileCheck %s --check-prefix=STATE
+#
+# A budget counts the quantum state with the tensors: 20 qubits are a state of 16 MiB, and t is 8 MiB. Within 30 MiB
+# both fit; within 20 MiB they do not together, an error where t is made; within 10 MiB the state alone does not,
+# an error where the loop takes the qubits past the 19 whose state fits.
+
+# FITS: |0>: 0.5000
+# FITS: 1.000000
+# BOTH: budget-qubits.nova:[[@LINE+13]]:{{.*}} error: the program can need 25165824 bytes (24.0 MiB) here, over its budget of 20971520 bytes (20.0 MiB)
+# BOTH: note: 16777216 bytes (16.0 MiB) of it is the state of 20 qubits
+# BOTH: note: 8388608 bytes (8.0 MiB) of it is this tensor
+# STATE: budget-qubits.nova:[[@LINE+4]]:{{.*}} error: the program can use 20 qubits, whose state is 16777216 bytes (16.0 MiB), over its budget of 10485760 bytes (10.0 MiB)
+
+ignite:
+    qubit first = qpu.alloc()
+    for (int i = 0; i < 19; i += 1):
+        qubit q = qpu.alloc()
+        qpu.cx(first, q)
+        qpu.probs(q)
+    qpu.h(first)
+    qpu.probs(first)
+    Tensor t = ones(1024, 1024)
+    print(t[0, 0])

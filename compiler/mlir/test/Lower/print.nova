@@ -2,7 +2,9 @@
 #
 # print(a, b): a nova.print per value, the ones before the last marked continues (a space follows, not a newline);
 # print(): nova.newline. Written as text and parsed back (nova-opt), so the forms round-trip: nova.newline is an op
-# of its own, since an optional value at the end of nova.print would take the next line's %x as its value.
+# of its own, since an optional value at the end of nova.print would take the next line's %x as its value. A string
+# literal is nova.print_text, its text as written: Nova has no escapes, so \t is a backslash and a t, as the
+# interpreter prints it.
 
 ignite:
     int total = 30
@@ -14,3 +16,7 @@ ignite:
     print()
     # CHECK: nova.print %{{.*}} : i32
     print(7)
+    # CHECK: nova.print_text "PASS" {continues}
+    # CHECK: nova.print %{{.*}} {continues} : i32
+    # CHECK-NEXT: nova.print_text "a\\ttab"
+    print("PASS", 7, "a\ttab")

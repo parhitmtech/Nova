@@ -1,0 +1,20 @@
+# RUN: not nova-compile %s --logical -o %t.exe 2>&1 | FileCheck %s
+# RUN: not nova-compile %s --gpu --logical -o %t.exe 2>&1 | FileCheck %s --check-prefix=GPU
+#
+# A program with more qubits than the simulator holds is an error before it runs, at the line that takes it past the
+# limit: here 33 qubits, against 30 on the CPU (a state of 16 GiB) and 32 on the GPU (64 GiB). The runtime keeps every
+# qubit, so a for loop's count once per iteration.
+
+ignite:
+    qubit first = qpu.alloc()
+    qpu.h(first)
+    # CHECK: qubits.nova:[[@LINE+1]]:{{.*}} error: the program can use 33 qubits, more than the simulator holds (30, a state of 16 GiB): their state would be 128 GiB
+    for (int i = 0; i < 10; i += 1):
+        for (int j = 0; j < 3; j += 1):
+            qubit q = qpu.alloc()
+            qpu.cx(first, q)
+            qpu.probs(q)
+    qubit a = qpu.alloc()
+    # GPU: qubits.nova:[[@LINE+1]]:{{.*}} error: the program can use 33 qubits, more than the simulator holds (32, a state of 64 GiB): their state would be 128 GiB
+    qubit b = qpu.alloc()
+    qpu.probs(first, a, b)

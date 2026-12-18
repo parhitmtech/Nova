@@ -1,0 +1,13 @@
+# RUN: not nova-compile %s --emit=ttir 2>&1 | FileCheck %s
+#
+# What a kernel cannot be lowered with yet (docs/KERNELS.md): loops other than a count up by a step
+
+@kernel
+def looping(Tensor x, int n):
+    int i = 0
+    # CHECK: lowering-errors.nova:[[@LINE+1]]:5: error[E0601]: nova-lower cannot lower this statement in a kernel (for loops counting up, assignments, tile calls) yet
+    while (i < n):
+        i += 1
+
+ignite:
+    print(1)

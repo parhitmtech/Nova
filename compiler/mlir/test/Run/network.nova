@@ -1,0 +1,63 @@
+# RUN: nova-compile %s --memory-report -o %t.exe 2>&1 | FileCheck %s --check-prefix=PREDICTED
+# RUN: env NOVA_MEMORY=1 %t.exe 2>&1 | FileCheck %s
+#
+# A two-layer network with ReLU, trained on 64 examples with its backward pass written out: the peak predicted through
+# its functions and loops is the peak reached.
+
+# PREDICTED: nova-memory @main
+# PREDICTED-NEXT: peak: 62720 bytes
+# CHECK-DAG: 1
+# CHECK-DAG: nova-memory: peak 62720 bytes, 0 never freed
+
+def transpose(Tensor a, int rows, int cols) -> Tensor:
+    Tensor t = zeros(cols, rows)
+    for (int i = 0; i < rows; i += 1):
+        for (int j = 0; j < cols; j += 1):
+            t[j, i] = a[i, j]
+    return t
+
+# 1 where a is positive, 0 elsewhere: ReLU's derivative
+def positive(Tensor a, int rows, int cols) -> Tensor:
+    Tensor m = zeros(rows, cols)
+    for (int i = 0; i < rows; i += 1):
+        for (int j = 0; j < cols; j += 1):
+            if (a[i, j] > 0.0):
+                m[i, j] = 1.0
+    return m
+
+# Numbers between -0.5 and 0.5, the same every run
+def numbers(int rows, int cols, int seed) -> Tensor:
+    Tensor t = zeros(rows, cols)
+    int s = seed
+    for (int i = 0; i < rows; i += 1):
+        for (int j = 0; j < cols; j += 1):
+            s = (s * 137 + 59) % 1009
+            t[i, j] = s
+    return t / 1009.0 - 0.5
+
+def loss(Tensor e, int rows) -> double:
+    double s = 0.0
+    for (int i = 0; i < rows; i += 1):
+        s += e[i, 0] * e[i, 0]
+    return s
+
+def train(int n, int features, int hidden, int steps) -> double:
+    Tensor x = numbers(n, features, 1)
+    Tensor y = numbers(n, 1, 2)
+    Tensor w1 = numbers(features, hidden, 3)
+    Tensor w2 = numbers(hidden, 1, 4)
+    double last = 0.0
+    for (int i = 0; i < steps; i += 1):
+        Tensor h = x @ w1
+        Tensor mask = positive(h, n, hidden)
+        Tensor a = h * mask
+        Tensor e = a @ w2 - y
+        Tensor g2 = transpose(a, n, hidden) @ e
+        Tensor g1 = transpose(x, n, features) @ ((e @ transpose(w2, hidden, 1)) * mask)
+        w1 = w1 - g1 * 0.001
+        w2 = w2 - g2 * 0.001
+        last = loss(e, n)
+    return last
+
+ignite:
+    print(train(64, 32, 16, 1) > train(64, 32, 16, 200))

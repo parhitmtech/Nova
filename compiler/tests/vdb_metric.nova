@@ -1,0 +1,4 @@
+# An unknown metric: a runtime error (R0013) naming the ones there are
+ignite:
+    int db = vdb_hnsw(4, "manhattan")
+    print(db)

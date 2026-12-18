@@ -1,0 +1,20 @@
+# RUN: nova-compile %S/../../../../examples/kernels/matmul.nova --emit=ttir --kernel=matmul_tf32 -o %t.ttir && FileCheck %s < %t.ttir
+# RUN: not nova-compile %S/../../../../examples/kernels/matmul.nova --emit=ttir -o %t.both 2>&1 | FileCheck %s --check-prefix=ONE
+#
+# The matmul written in Nova (examples/kernels/matmul.nova; docs/KERNELS.md, D2) as Triton IR: 2D blocks from
+# tile.column and tile.row (tt.expand_dims, tt.broadcast), a for loop over K as scf.for carrying the accumulator, and
+# tile.dot_tf32 as tt.dot on tensor cores. Common subexpressions are merged before it is written.
+
+# CHECK: tt.func public @matmul_tf32(
+# CHECK: %[[ZERO:.*]] = arith.constant dense<0.000000e+00> : tensor<64x64xf32>
+# CHECK: %[[LOOP:.*]] = scf.for %[[K:.*]] = %{{.*}} to %arg5 step %{{.*}} iter_args(%[[ACC:.*]] = %[[ZERO]]) -> (tensor<64x64xf32>) : i32 {
+# CHECK: tt.expand_dims %{{.*}} {axis = 1 : i32} : tensor<64xi32> -> tensor<64x1xi32>
+# CHECK: tt.broadcast %{{.*}} : tensor<64x1xi32> -> tensor<64x32xi32>
+# CHECK: %[[X:.*]] = tt.load %{{.*}}, %{{.*}}, %{{.*}} : tensor<64x32x!tt.ptr<f32>>
+# CHECK: %[[Y:.*]] = tt.load %{{.*}}, %{{.*}}, %{{.*}} : tensor<32x64x!tt.ptr<f32>>
+# CHECK: %[[D:.*]] = tt.dot %[[X]], %[[Y]], %[[ACC]], inputPrecision = tf32 : tensor<64x32xf32> * tensor<32x64xf32> -> tensor<64x64xf32>
+# CHECK: scf.yield %[[D]] : tensor<64x64xf32>
+# CHECK: tt.store %{{.*}}, %[[LOOP]], %{{.*}} : tensor<64x64x!tt.ptr<f32>>
+# CHECK-NOT: @matmul(
+
+# ONE: error: --emit=ttir writes one kernel, and {{.*}}matmul.nova has several (matmul, matmul_tf32): choose one with --kernel=NAME

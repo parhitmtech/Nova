@@ -1,0 +1,12 @@
+# RUN: nova-compile %s -o %t.exe
+# RUN: not %t.exe 2>&1 | FileCheck %s
+#
+# A transpose is of a tensor of rank 1 or 2, as in the interpreter: rank 3 stops the program with its error
+
+# CHECK: 1
+# CHECK-NEXT: transpose-rank.nova:[[@LINE+4]]: runtime error[R0003]: tensor_T supports 1-D and 2-D tensors only (got rank 3); use tensor_reshape first
+ignite:
+    Tensor t = ones(2, 2, 2)
+    print(1)
+    Tensor u = t.T
+    print(u)

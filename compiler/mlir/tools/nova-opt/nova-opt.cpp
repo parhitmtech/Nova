@@ -11,16 +11,24 @@
 
 #include "Nova/NovaDialect.h"
 #include "Nova/Passes.h"
+#include "QNova/QNovaDialect.h"
+#include "QNova/QNovaPasses.h"
+#include "Atom/AtomDialect.h"
+#include "Atom/AtomPasses.h"
+#include "Tile/TileDialect.h"
 
 int main(int argc, char** argv)
 {
     mlir::registerTransformsPasses();  // the general passes: canonicalize, cse, loop-invariant code motion, ...
     nova::registerPasses();            // Nova's lowering toward LLVM
+    nova::registerAnalysisPasses();    // Nova's analyses: --nova-memory-report
+    qnova::registerPasses();           // compiling circuits for a neutral-atom machine
+    atom::registerPasses();            // ... down to its timed hardware instructions
 
     // The dialects a .mlir file may use: nova, and the upstream ones Nova lowers to (docs/DESIGN.md, C2)
     mlir::DialectRegistry registry;
     registry.insert<nova::NovaDialect, mlir::arith::ArithDialect, mlir::func::FuncDialect, mlir::scf::SCFDialect,
-                    mlir::ub::UBDialect>();
+                    mlir::ub::UBDialect, qnova::QNovaDialect, atom::AtomDialect, tile::TileDialect>();
 
     return mlir::asMainReturnCode(mlir::MlirOptMain(argc, argv, "Nova's MLIR driver\n", registry));
 }

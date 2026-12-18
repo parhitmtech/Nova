@@ -1,0 +1,7 @@
+# An add past an index's memory budget: a runtime error (R0013), and the index as it was
+ignite:
+    int db = vdb_flat(4, "l2")
+    vdb_budget(db, 42)
+    Tensor v = zeros(1, 4)
+    print(vdb_add(db, v), vdb_add(db, v))
+    print(vdb_add(db, v))

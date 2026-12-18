@@ -329,6 +329,25 @@ test('bad input from a client does not stop the server', async () => {
   assert.ok(parseError, 'a parse error is answered');
 });
 
+test('quantum code: qubit is a type, the qpu gates complete and hover, no-cloning is reported', async () => {
+  const QURI = fileUri(path.join(DIR, 'circuit.nova'));
+  const text = 'ignite:\n    qubit a = qpu.alloc()\n    qpu.h(a)\n    qpu.cx(a, a)\n';
+  const d = client.diagnosticsFor(QURI);
+  client.notify('textDocument/didOpen', { textDocument: { uri: QURI, languageId: 'nova', version: 1, text } });
+  const diags = await d;
+  assert.deepEqual(diags.map(x => x.code), ['E0528']);
+  const fixed = client.diagnosticsFor(QURI);
+  client.notify('textDocument/didChange', { textDocument: { uri: QURI }, contentChanges: [{ text: 'ignite:\n    qubit a = qpu.alloc()\n    qpu.h(a)\n    qpu.\n' }] });
+  await fixed;
+  const items = (await client.request('textDocument/completion', { textDocument: { uri: QURI }, position: { line: 3, character: 8 } })).result;
+  for (const gate of ['alloc', 'h', 'cx', 'measure', 'probs']) assert.ok(items.some(i => i.label === gate), gate);
+  client.notify('textDocument/didChange', { textDocument: { uri: QURI }, contentChanges: [{ text: 'ignite:\n    qubit a = qpu.alloc()\n    qpu.h(a)\n    print(qpu.measure(a))\n' }] });
+  const h = (await client.request('textDocument/hover', { textDocument: { uri: QURI }, position: { line: 2, character: 8 } })).result;
+  assert.match(h.contents.value, /qpu\.h\(q\): Hadamard/);
+  const q = (await client.request('textDocument/hover', { textDocument: { uri: QURI }, position: { line: 1, character: 10 } })).result;
+  assert.match(q.contents.value, /qubit a/);
+});
+
 test('shutdown, then exit: the server ends with status 0', async () => {
   const r = await client.request('shutdown', null);
   assert.equal(r.result, null);

@@ -140,6 +140,13 @@ The condition of `if`, `elif`, `while` and `switch` is written in parentheses: `
 After a `:`, the rest of the line can hold one simple statement (`if (x): y = 1`), but not another `if`, `while`,
 `do`, `for` or `switch`: start the block on the next line.
 
+### E0208: invalid memory budget
+
+A function's budget, `@memory(80 GiB)` on the line before its `def`, is a whole number followed by `B`, `KiB`, `MiB`,
+`GiB` or `TiB`, or by no unit for bytes. `GB` and `MB` are not units Nova knows, and the budget must be under 8 EiB
+(2^63 bytes). `nova-compile` checks the function against its budget (docs/MEMORY_BUDGETS.md); the interpreter runs it as
+written.
+
 ## Files and modules
 
 ### E0301: `orbit` without a module name
@@ -340,6 +347,17 @@ Something that cannot be assigned to as written, such as a whole array field (as
 A vector or map method used in a way it does not support: `sum()` on strings, `sort()` on objects, a method that
 gives no value used as one, or a method the container does not have.
 
+### E0528: quantum state copied (no-cloning)
+
+A quantum state cannot be copied, so a qubit variable cannot be assigned to another, a gate cannot be given the same
+qubit twice (`qpu.cx(a, a)`), and a gate takes qubit variables, not expressions. A gate changes the qubit its
+variable holds: write `qpu.h(a)`, and `a` holds the new state.
+
+### E0529: qubit where it cannot go yet
+
+A qubit cannot be passed to a function of your own, or returned from one, yet: a function would get a copy of a
+state that cannot be copied. Apply the gates where the qubit is allocated.
+
 ## Not supported yet
 
 ### E0601: not supported by this compiler yet
@@ -411,6 +429,38 @@ raises the limit, so long training runs are not stopped.)
 ### R0011: file could not be read
 
 A file the program reads, such as a CSV with `tensor_load_csv`, does not exist or is not in the expected format.
+
+### R0012: over the memory budget
+
+Only compiled programs raise it, and only with a budget: the program's, from `nova-compile --memory-budget`, or a function's own, from `@memory(80 GiB)` on the line before its `def`. The program would have made a tensor that goes over a budget in force:
+
+- **The program's budget** (`with 300000 in use: over the memory budget of ...`). This is the bytes all its tensors have in use, less the memory for its quantum state.
+- **A function's budget** (`with 0 in use since 'train' was called: over its budget of ...`). This is the bytes made since that call of the function, so its arguments do not count. A function called from another with a smaller budget is held to the smaller one, and the error names that function.
+
+The program stops at the tensor's line, before the tensor is made. The compiler checks every size it can tell before the program runs. This error covers the sizes it could not tell, the ones it warned about.
+
+### R0013: vector database operation failed
+
+A `vdb_*` call (NovaDB, the vector database) could not do what it was asked. The message names the call and the reason:
+
+- **The handle:** a number that is not an index's handle, because it was never made or was freed with `vdb_free`.
+- **The vectors:** a vector or query without the index's number of elements, or with a NaN or an infinity.
+- **The arguments:** an unknown metric (use `"l2"`, `"ip"` or `"cosine"`), or a negative `k` or `ef`.
+- **The file:** one that does not exist, is not an index file, or is damaged. The message says which part failed its check.
+- **Writing:** adding to or saving an index opened with `vdb_open`, which is read-only; `vdb_load` it to add to it.
+- **The budget:** an add that would take an index past the bytes `vdb_budget` gave it. The index is left as it was.
+- **Quantized:** adding to an index after `vdb_quantize`: a quantized index is searched and saved, not added to.
+- **The build:** a Nova built without NovaDB (built without Rust's cargo installed). Every `vdb_*` call says so.
+
+### R0014: language model operation failed
+
+An `lm_*` call (NovaLM, language models) could not do what it was asked. The message names the call and the reason:
+
+- **The handle:** a number that is not a model's handle, because it was never opened or was freed with `lm_free`.
+- **The file:** one that does not exist, is not a Nova weights file, is damaged, or holds a model that is not of the Llama architecture.
+- **The context:** a prompt and the tokens asked for past the model's longest context, or an empty prompt.
+- **The budget:** one too small to hold the weights and any keys and values beside them (`lm_budget_tokens`).
+- **The build:** a Nova built without NovaLM (built without Rust's cargo installed). Every `lm_*` call says so.
 
 ## Warnings
 

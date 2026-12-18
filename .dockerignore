@@ -2,6 +2,8 @@
 .github
 **/node_modules
 **/dist
+# ...but not the collectives' sources (P1), which the runtime compiles (ring.c)
+!compiler/mlir/runtime/gpu/dist
 **/.env
 **/.env.*
 compiler/build

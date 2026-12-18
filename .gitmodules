@@ -1,0 +1,6 @@
+[submodule "compiler/third_party/NovaDB"]
+	path = compiler/third_party/NovaDB
+	url = https://github.com/parhitmtech/NovaDB.git
+[submodule "compiler/third_party/NovaLM"]
+	path = compiler/third_party/NovaLM
+	url = https://github.com/parhitmtech/NovaLM.git

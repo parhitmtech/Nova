@@ -1,0 +1,16 @@
+# RUN: not nova-compile %s --run 2>&1 | FileCheck %s
+#
+# A gradient the compiler cannot differentiate yet is an error at the backward, naming what it would pass through,
+# never a wrong number
+
+# CHECK: autograd-errors.nova:[[@LINE+10]]:{{.*}}: error: backward cannot reach the tensors marked by requires_grad through 'func.call' in compiled code yet: the compiler differentiates +, -, *, /, their tensor-and-number forms, @, .T, relu, sigmoid, tanh_t, tensor_sum_rows and mse_loss within one block
+# CHECK: autograd-errors.nova:[[@LINE+8]]:{{.*}}: note: the gradient would pass through this value
+def twice(Tensor t) -> Tensor:
+    return t * 2.0
+
+ignite:
+    Tensor w = ones(2, 2)
+    Tensor x = ones(2, 2)
+    requires_grad(w)
+    Tensor y = twice(w @ x)
+    backward(y.T)

@@ -1,0 +1,35 @@
+module {
+  tt.func public @gather_rows_b(%arg0: !tt.ptr<f32> {tt.divisibility = 16 : i32}, %arg1: !tt.ptr<f32> {tt.divisibility = 16 : i32}, %arg2: !tt.ptr<f32> {tt.divisibility = 16 : i32}, %arg3: i32) attributes {noinline = false} {
+    %0 = tt.get_program_id y : i32
+    %1 = tt.get_program_id x : i32
+    %2 = arith.constant 1024 : i32
+    %3 = arith.muli %1, %2 : i32
+    %4 = tt.make_range {end = 1024 : i32, start = 0 : i32} : tensor<1024xi32>
+    %5 = tt.splat %3 : i32 -> tensor<1024xi32>
+    %6 = arith.addi %5, %4 : tensor<1024xi32>
+    %7 = arith.constant 0 : i32
+    %8 = tt.splat %7 : i32 -> tensor<1024xi32>
+    %9 = arith.muli %6, %8 : tensor<1024xi32>
+    %10 = tt.splat %0 : i32 -> tensor<1024xi32>
+    %11 = arith.addi %10, %9 : tensor<1024xi32>
+    %12 = tt.bitcast %arg1 : !tt.ptr<f32> -> !tt.ptr<i32>
+    %13 = tt.splat %12 : !tt.ptr<i32> -> tensor<1024x!tt.ptr<i32>>
+    %14 = tt.addptr %13, %11 : tensor<1024x!tt.ptr<i32>>, tensor<1024xi32>
+    %15 = tt.load %14 : tensor<1024x!tt.ptr<i32>>
+    %16 = arith.muli %0, %arg3 : i32
+    %17 = tt.splat %16 : i32 -> tensor<1024xi32>
+    %18 = arith.addi %17, %6 : tensor<1024xi32>
+    %19 = tt.splat %arg3 : i32 -> tensor<1024xi32>
+    %20 = arith.muli %15, %19 : tensor<1024xi32>
+    %21 = arith.addi %20, %6 : tensor<1024xi32>
+    %22 = arith.cmpi slt, %6, %19 : tensor<1024xi32>
+    %23 = tt.splat %arg0 : !tt.ptr<f32> -> tensor<1024x!tt.ptr<f32>>
+    %24 = tt.addptr %23, %21 : tensor<1024x!tt.ptr<f32>>, tensor<1024xi32>
+    %25 = arith.constant dense<0.000000e+00> : tensor<1024xf32>
+    %26 = tt.load %24, %22, %25 : tensor<1024x!tt.ptr<f32>>
+    %27 = tt.splat %arg2 : !tt.ptr<f32> -> tensor<1024x!tt.ptr<f32>>
+    %28 = tt.addptr %27, %18 : tensor<1024x!tt.ptr<f32>>, tensor<1024xi32>
+    tt.store %28, %26, %22 : tensor<1024x!tt.ptr<f32>>
+    tt.return
+  }
+}

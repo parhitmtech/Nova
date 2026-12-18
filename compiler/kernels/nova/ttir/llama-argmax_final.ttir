@@ -1,0 +1,47 @@
+module {
+  tt.func public @argmax_final(%arg0: !tt.ptr<f32> {tt.divisibility = 16 : i32}, %arg1: !tt.ptr<f32> {tt.divisibility = 16 : i32}, %arg2: !tt.ptr<f32> {tt.divisibility = 16 : i32}, %arg3: i32) attributes {noinline = false} {
+    %0 = tt.make_range {end = 1024 : i32, start = 0 : i32} : tensor<1024xi32>
+    %1 = tt.splat %arg3 : i32 -> tensor<1024xi32>
+    %2 = arith.cmpi slt, %0, %1 : tensor<1024xi32>
+    %3 = tt.splat %arg0 : !tt.ptr<f32> -> tensor<1024x!tt.ptr<f32>>
+    %4 = tt.addptr %3, %0 : tensor<1024x!tt.ptr<f32>>, tensor<1024xi32>
+    %5 = arith.constant dense<0.000000e+00> : tensor<1024xf32>
+    %6 = tt.load %4, %2, %5 : tensor<1024x!tt.ptr<f32>>
+    %7 = arith.constant 1.000000e+30 : f32
+    %8 = arith.constant 0.000000e+00 : f32
+    %9 = arith.subf %8, %7 : f32
+    %10 = tt.splat %9 : f32 -> tensor<1024xf32>
+    %11 = arith.select %2, %6, %10 : tensor<1024xi1>, tensor<1024xf32>
+    %12 = tt.expand_dims %11 {axis = 0 : i32} : tensor<1024xf32> -> tensor<1x1024xf32>
+    %14 = "tt.reduce"(%12) <{axis = 1 : i32}> ({
+    ^bb0(%ra13: f32, %rb13: f32):
+      %rc13 = arith.maxnumf %ra13, %rb13 : f32
+      tt.reduce.return %rc13 : f32
+    }) : (tensor<1x1024xf32>) -> tensor<1xf32>
+    %15 = tt.splat %arg1 : !tt.ptr<f32> -> tensor<1024x!tt.ptr<f32>>
+    %16 = tt.addptr %15, %0 : tensor<1024x!tt.ptr<f32>>, tensor<1024xi32>
+    %17 = arith.constant dense<0.000000e+00> : tensor<1024xf32>
+    %18 = tt.load %16, %2, %17 : tensor<1024x!tt.ptr<f32>>
+    %19 = tt.splat %7 : f32 -> tensor<1024xf32>
+    %20 = arith.select %2, %18, %19 : tensor<1024xi1>, tensor<1024xf32>
+    %21 = arith.constant 0.000000e+00 : f32
+    %22 = tt.broadcast %14 : tensor<1xf32> -> tensor<1024xf32>
+    %23 = arith.cmpf oeq, %11, %22 : tensor<1024xf32>
+    %24 = arith.select %23, %20, %19 : tensor<1024xi1>, tensor<1024xf32>
+    %25 = tt.splat %21 : f32 -> tensor<1024xf32>
+    %26 = arith.subf %25, %24 : tensor<1024xf32>
+    %27 = tt.expand_dims %26 {axis = 0 : i32} : tensor<1024xf32> -> tensor<1x1024xf32>
+    %29 = "tt.reduce"(%27) <{axis = 1 : i32}> ({
+    ^bb0(%ra28: f32, %rb28: f32):
+      %rc28 = arith.maxnumf %ra28, %rb28 : f32
+      tt.reduce.return %rc28 : f32
+    }) : (tensor<1x1024xf32>) -> tensor<1xf32>
+    %30 = tt.splat %21 : f32 -> tensor<1xf32>
+    %31 = arith.subf %30, %29 : tensor<1xf32>
+    %32 = tt.make_range {end = 1 : i32, start = 0 : i32} : tensor<1xi32>
+    %33 = tt.splat %arg2 : !tt.ptr<f32> -> tensor<1x!tt.ptr<f32>>
+    %34 = tt.addptr %33, %32 : tensor<1x!tt.ptr<f32>>, tensor<1xi32>
+    tt.store %34, %31 : tensor<1x!tt.ptr<f32>>
+    tt.return
+  }
+}

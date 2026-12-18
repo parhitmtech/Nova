@@ -1,0 +1,20 @@
+# RUN: nova-compile %s --memory-budget=1MiB -o %t.exe 2>&1 | FileCheck %s --check-prefix=WARN
+# RUN: not %t.exe 2>&1 | FileCheck %s
+# RUN: nova-compile %s --memory-budget=10MiB -o %t.fits
+# RUN: %t.fits | FileCheck %s --check-prefix=FITS
+#
+# A size the compiler cannot tell (n, which a loop computes): it warns, and the compiled program checks the budget as it
+# runs. The 400 x 400 tensor is 1280000 bytes: over a budget of 1 MiB, an error at its line before it is made; within
+# 10 MiB, the program runs.
+
+# WARN: warning: cannot tell whether the program fits its budget of 1048576 bytes (1.0 MiB)
+# CHECK-NOT: 1.000000
+# CHECK: budget-runtime.nova:[[@LINE+7]]: runtime error[R0012]: the tensor made here needs 1280000 bytes, with 0 in use: over the memory budget of 1048576 bytes for tensors
+# FITS: 1.000000
+
+ignite:
+    int n = 0
+    for (int i = 0; i < 4; i += 1):
+        n += 100
+    Tensor a = ones(n, n)
+    print(a[0, 0])

@@ -50,7 +50,8 @@ namespace {
 
     bool is_type_keyword(TokenType k)
     {
-        return k == INT_TYPE || k == FLOAT_TYPE || k == DOUBLE_TYPE || k == BOOL_TYPE || k == STRING_TYPE || k == TENSOR_TYPE;
+        return k == INT_TYPE || k == FLOAT_TYPE || k == DOUBLE_TYPE || k == BOOL_TYPE || k == STRING_TYPE || k == TENSOR_TYPE ||
+               k == QUBIT_TYPE;
     }
 
     class Checker
@@ -192,6 +193,9 @@ namespace {
         add(EntityKind::BuiltinType, "map");
         add(EntityKind::Module, "hf");
         add(EntityKind::Module, "sol");
+        add(EntityKind::BuiltinType, "Block");  // a kernel's block of values: Block<float>
+        add(EntityKind::Module, "tile");        // GPU kernels: tile.program_id(0), tile.arange(0, 1024), tile.load, ...
+        add(EntityKind::Module, "qpu");  // quantum circuits: qpu.alloc(), qpu.h(q), qpu.cx(a, b), qpu.measure(q), ...
         add(EntityKind::None, "none");
     }
 
@@ -239,7 +243,7 @@ namespace {
     // The parameters, then the body. A method is checked with selfClass set to its class.
     void Checker::check_function(uint32_t n)
     {
-        vector<uint32_t> kids = tree.children(n);  // ParamList, ReturnTypes if written, Block
+        vector<uint32_t> kids = tree.children(n);  // ParamList, ReturnTypes if written, Memory if written, Block
         bool outerInFunction = inFunction;
         int outerLoops = loops;
         inFunction = true;
@@ -251,7 +255,7 @@ namespace {
             if (!type.empty()) check_type(type[0]);
             if (tree.token(p).kind != SELF) declare_variable(p);
         }
-        if (kids.size() == 3)
+        if (tree.kind(kids[1]) == NodeKind::ReturnTypes)
         {
             for (uint32_t t : tree.children(kids[1])) check_type(t);
         }

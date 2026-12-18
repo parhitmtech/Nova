@@ -1,0 +1,5 @@
+# A freed vector database handle, used: a runtime error (R0013), as a freed tensor is
+ignite:
+    int db = vdb_flat(2, "l2")
+    vdb_free(db)
+    print(vdb_len(db))

@@ -1,0 +1,10 @@
+# RUN: not nova-compile %s --memory-budget=1000GiB -o %t.exe 2>&1 | FileCheck %s
+# difftest: skip (a compile-time check of --memory-budget; the program is too large to run)
+#
+# 2 billion by 2 billion elements: more bytes than 64 bits can count, which must not look like few
+
+# CHECK: error: the program can need 9223372036854775807 bytes (8.0 EiB) here, over its budget
+ignite:
+    int n = 2000000000
+    Tensor a = zeros(n, n)
+    print(a[0, 0])

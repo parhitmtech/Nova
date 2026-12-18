@@ -1,0 +1,2 @@
+{"name": "zoned", "grid": {"width": 8, "height": 4},
+ "zones": [{"name": "storage", "rows": [0, 1]}, {"name": "entangling", "rows": [3, 3], "rydberg": true}]}

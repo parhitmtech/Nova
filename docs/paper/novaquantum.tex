@@ -1,0 +1,896 @@
+\documentclass[11pt]{article}
+
+% ---------------------------------------------------------------------------------------------------------------
+% NovaQuantum: an SSA-based compiler on MLIR and LLVM for machine learning, GPU kernels and neutral-atom hardware.
+% Self-contained: compiles with pdflatex (Overleaf, TeX Live, MiKTeX) using standard packages only.
+% ---------------------------------------------------------------------------------------------------------------
+
+\usepackage[margin=1in]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage{microtype}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage{graphicx}
+\usepackage{xcolor}
+\usepackage{listings}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,shapes.geometric}
+\usepackage[hidelinks]{hyperref}
+\usepackage{caption}
+
+\definecolor{codebg}{RGB}{246,247,250}
+\definecolor{kw}{RGB}{40,70,160}
+\definecolor{cm}{RGB}{110,110,110}
+\lstdefinelanguage{Nova}{
+  morekeywords={def,class,struct,extends,self,return,if,elif,else,while,do,for,switch,case,default,break,continue,
+                pass,and,or,not,true,false,ignite,orbit,int,float,double,bool,string,Tensor,qubit,vector,map,none,
+                Block},
+  sensitive=true, morecomment=[l]{\#}, morestring=[b]"
+}
+\lstdefinelanguage{MLIR}{
+  morekeywords={func,scf,qnova,arith,return,yield,if,else},
+  sensitive=true, morecomment=[l]{//}
+}
+\lstset{basicstyle=\ttfamily\small, backgroundcolor=\color{codebg}, keywordstyle=\color{kw}\bfseries,
+        commentstyle=\color{cm}\itshape, frame=single, rulecolor=\color{black!15}, columns=fullflexible,
+        keepspaces=true, showstringspaces=false, xleftmargin=4pt, xrightmargin=4pt, aboveskip=6pt, belowskip=6pt,
+        breaklines=true, breakatwhitespace=true, postbreak=\mbox{\textcolor{cm}{$\hookrightarrow$}\space}}
+
+\title{\textbf{NovaQuantum: An SSA-Based Compiler on MLIR and LLVM\\
+for Machine Learning, GPU Kernels and Neutral-Atom Quantum Hardware}}
+\author{Parhit Mathur\\
+\small Source code: \url{https://github.com/parhitmtech/NovaQuantum}}
+\date{December 2026}
+
+\begin{document}
+\maketitle
+
+% ===============================================================================================================
+\begin{abstract}
+We present \emph{NovaQuantum}, a compiler built from scratch in C++ on MLIR and LLVM. It compiles three kinds of
+code. First, \emph{Nova}, a statically typed language with Python's syntax and built-in tensors, is lowered through a
+custom MLIR dialect in static single-assignment (SSA) form and LLVM to native code, which runs up to $215\times$
+faster than Nova's reference interpreter and matches its output on every program both accept. Second, quantum
+circuits, written in Nova or imported from OpenQASM~3, are compiled for a neutral-atom quantum computer. In the
+\texttt{qnova} dialect each qubit is an SSA value, so the no-cloning theorem becomes a verifiable rule of the IR.
+Circuits are decomposed into the machine's native gates, optimized on SSA def-use chains, routed by physically moving
+atoms, placed in entangling and storage zones by a register allocator, and lowered to timed hardware instructions
+for a machine described in a file. Third, GPU kernels written in Nova are lowered through a tile dialect of the
+compiler's own to Triton IR. With these kernels alone, a complete language model (SmolLM2-135M) runs on an NVIDIA
+A100 at 742 tokens per second, $1.64\times$ the fastest PyTorch path (\texttt{torch.compile} with CUDA graphs) and
+$13\times$ the CPU, producing exactly the CPU's tokens. Around these paths, the compiler checks memory budgets at
+compile time, computes gradients as a compiler pass, and ships with two libraries written for the project: a
+language-model runtime with a paged KV cache, and a vector database. Every result is checked against an independent reference: the interpreter, the circuit as written,
+Qiskit (88 of 88 comparisons agree), NumPy, PyTorch, and Hugging Face \texttt{transformers}.
+\end{abstract}
+
+% ===============================================================================================================
+\section{Introduction}
+
+Machine-learning code is written in Python, a dynamically typed language whose performance comes from libraries
+written in C++ and CUDA that the language itself cannot see into. Quantum software follows the same pattern: circuits
+are built by Python libraries (Qiskit, Cirq, CUDA-Q) and handed to compilers as gate lists. In both cases the
+program's structure, its types and its invariants are invisible to the compiler that runs it.
+
+This paper describes a compiler that takes the opposite approach. \emph{Nova} is a compiled, statically typed
+language that reads like Python, with tensors, automatic differentiation and qubits as first-class types. Its
+compiler, \emph{NovaQuantum}, lowers programs through MLIR~\cite{mlir} and LLVM~\cite{llvm}. Because the compiler sees
+the whole program, it can check tensor code before it runs, prove that a program fits in memory, enforce physical
+laws of quantum computing as rules of its IR, schedule circuits for a specific machine, and compile GPU kernels
+written in the same language.
+
+For quantum code we target \emph{neutral-atom} computers~\cite{saffman2010,bluvstein2022}, in which qubits are single
+atoms held in optical tweezers. Two properties of this hardware shape the compiler. Atoms can be moved, so two qubits
+can be brought together without the SWAP gates that fixed-coupling hardware needs. And two-qubit gates excite atoms
+to Rydberg states, which forbids running two such gates close together at the same time (the \emph{blockade}), so the
+schedule must respect a geometric exclusion rule.
+
+For GPU code we follow Triton's programming model~\cite{triton}: a kernel works on blocks of values, and the compiler
+decides how threads share them. Nova's kernels are type-checked like the rest of the language and lowered through
+MLIR to Triton IR, which Triton compiles to GPU code. The test of this path is a whole model: every step of a Llama
+decoder's forward pass written as Nova kernels and run on an A100.
+
+\paragraph{Contributions.}
+\begin{enumerate}
+  \item An SSA-based compiler for a statically typed, Python-syntax language on MLIR and LLVM: a hand-written front
+        end, a \texttt{nova} dialect with declared memory effects, and conversion to LLVM
+        (Section~\ref{sec:classical}).
+  \item Memory known at compile time: peak memory as a formula of a program's sizes, \texttt{@memory} budgets that
+        are proved or refuted before the program runs, gradients computed by a compiler pass, and recomputation and
+        micro-batching to fit a training step into its budget (Section~\ref{sec:memory}).
+  \item \texttt{qnova}, a quantum dialect with qubits as SSA values and a no-cloning verifier, compiled through
+        decomposition, optimization, routing by atom moves and blockade-aware scheduling to an \texttt{atom} dialect
+        of timed instructions; extended with machine description files, zone allocation as register allocation,
+        fidelity budgets, and exact gradients by the parameter-shift rule (Sections~\ref{sec:quantum}
+        and~\ref{sec:machine}).
+  \item GPU kernels in Nova lowered through a \texttt{tile} dialect to Triton IR: matrix multiplication,
+        FlashAttention, decoding attention over a paged KV cache, and a complete language model's forward pass
+        (Section~\ref{sec:kernels}).
+  \item NovaLM and NovaDB, two Rust libraries built for the project and callable from Nova: language-model inference
+        with a paged KV cache, and an HNSW vector database (Section~\ref{sec:libraries}).
+  \item A verification method that checks every result against an independent reference, and production tooling
+        around the compiler: stable diagnostics, a fuzzed front end and a language server
+        (Sections~\ref{sec:method} and~\ref{sec:tooling}).
+\end{enumerate}
+
+% ===============================================================================================================
+\section{Background and Related Work}
+
+\paragraph{SSA and MLIR.} Static single assignment form~\cite{cytron1991} gives every value exactly one definition,
+which makes def-use chains explicit and turns many optimizations into local rewrites. MLIR~\cite{mlir} generalizes SSA
+to extensible \emph{dialects} of operations with their own types, verifiers and rewrite patterns, and lowers
+programs step by step between them. Our design follows this approach: ordinary code, quantum circuits and GPU kernels
+each get a dialect at the level where their rules are easiest to state.
+
+\paragraph{Memory planning and recomputation.} Compilers such as XLA plan the buffers of a whole program, and
+training systems trade memory for time by recomputing activations instead of keeping them~\cite{chen2016}. We bring
+both into the language: the budget is part of the program, and the compiler decides how to meet it.
+
+\paragraph{Quantum compilation.} Quantum compilers such as Qiskit's transpiler~\cite{qiskit} map circuits onto
+hardware with limited connectivity, typically by inserting SWAP gates. OpenQASM~3~\cite{openqasm3} is the common
+exchange format. A \emph{linear} use discipline on qubit values encodes no-cloning~\cite{wootters1982}. Neutral-atom
+processors implement single-qubit gates with Raman lasers and the controlled-$Z$ through the Rydberg
+blockade~\cite{saffman2010}, and recent devices move atoms during a computation~\cite{bluvstein2022,bluvstein2024}.
+Gradients of parameterized circuits can be computed exactly by the parameter-shift rule~\cite{mitarai2018,schuld2019}.
+
+\paragraph{GPU kernels and LLM inference.} Triton~\cite{triton} compiles block-level kernels written in Python to GPU
+code. FlashAttention~\cite{flashattention} computes attention in blocks with an online softmax, and
+Flash-Decoding~\cite{flashdecoding} splits decoding attention along the sequence. vLLM's PagedAttention~\cite{vllm}
+stores the KV cache in fixed-size blocks. Statevector simulation is bound by memory bandwidth~\cite{cuquantum}, as is
+decoding a language model one token at a time.
+
+\paragraph{Vector search.} HNSW~\cite{hnsw} is a graph index for approximate nearest-neighbor search, used by most
+vector databases. NovaDB implements it; its contribution is being built into the language and its memory budgets.
+
+% ===============================================================================================================
+\section{System Overview}
+
+Figure~\ref{fig:pipeline} shows the three compilation paths. All share the front end and diverge after the check
+pass.
+
+\begin{figure}[t]
+\centering
+\resizebox{\textwidth}{!}{%
+\begin{tikzpicture}[node distance=5mm and 6mm, every node/.style={font=\small},
+  box/.style={draw, rounded corners=2pt, align=center, minimum height=8mm, fill=blue!5},
+  q/.style={draw, rounded corners=2pt, align=center, minimum height=8mm, fill=violet!8},
+  g/.style={draw, rounded corners=2pt, align=center, minimum height=8mm, fill=orange!8},
+  arr/.style={-{Stealth[length=2mm]}, thick}]
+\node[box] (src) {Nova source\\or OpenQASM 3};
+\node[box, right=of src] (fe) {Front end\\scan, parse,\\check (types)};
+\node[box, right=of fe] (nova) {\texttt{nova} + \texttt{scf}\\+ \texttt{arith}\\(SSA)};
+\node[box, right=of nova] (llvm) {\texttt{llvm}\\dialect};
+\node[box, right=of llvm] (exe) {native code\\(AOT or JIT)};
+\node[q, below=10mm of nova] (qn) {\texttt{qnova}\\qubits as SSA};
+\node[q, right=of qn] (nat) {native gates\\$r$, $r_z$, $cz$};
+\node[q, right=of nat] (sch) {routed \&\\scheduled};
+\node[q, right=of sch] (atom) {\texttt{atom}\\timed instructions};
+\node[g, above=10mm of nova] (tile) {\texttt{tile}\\blocks};
+\node[g, right=of tile] (ttir) {Triton IR\\(text)};
+\node[g, right=of ttir] (gpu) {GPU code\\(Triton)};
+\draw[arr] (src) -- (fe); \draw[arr] (fe) -- (nova); \draw[arr] (nova) -- (llvm); \draw[arr] (llvm) -- (exe);
+\draw[arr] (fe.south) |- (qn.west); \draw[arr] (qn) -- (nat); \draw[arr] (nat) -- (sch); \draw[arr] (sch) -- (atom);
+\draw[arr] (fe.north) |- (tile.west); \draw[arr] (tile) -- (ttir); \draw[arr] (ttir) -- (gpu);
+\draw[arr, dashed] (sch.north) -- node[right, font=\scriptsize]{simulate} (llvm.south);
+\end{tikzpicture}}
+\caption{The three compilation paths. Ordinary code lowers through the \texttt{nova} dialect to LLVM. Quantum
+circuits lower through \texttt{qnova} to hardware instructions, and are also compiled to native code that runs them on
+a statevector simulator. \texttt{@kernel} functions lower through the \texttt{tile} dialect to Triton IR.}
+\label{fig:pipeline}
+\end{figure}
+
+\begin{lstlisting}[language=Nova, caption={Quantum teleportation in Nova: qubits, gates from the built-in
+\texttt{qpu} module, and classical feedback through \texttt{if}.}, label=lst:teleport]
+ignite:
+    qubit a = qpu.alloc()
+    qubit b = qpu.alloc()
+    qubit c = qpu.alloc()
+    qpu.ry(a, 2.0943951023931953)    # the state to send: |1> with probability 0.75
+    qpu.h(b)
+    qpu.cx(b, c)                     # b and c entangled
+    qpu.cx(a, b)
+    qpu.h(a)
+    bool m1 = qpu.measure(a)
+    bool m2 = qpu.measure(b)
+    if (m2):
+        qpu.x(c)
+    if (m1):
+        qpu.z(c)
+    qpu.probs(c)                     # |0>: 0.2500  |1>: 0.7500
+\end{lstlisting}
+
+% ===============================================================================================================
+\section{Methodology}
+\label{sec:method-design}
+
+\subsection{Front end}
+\label{sec:frontend}
+
+The scanner turns Python-style indentation into \texttt{NEWLINE}, \texttt{INDENT} and \texttt{DEDENT} tokens, which
+makes the language context-free over the token stream; the complete grammar is published in EBNF. The parser is
+recursive descent with precedence climbing and writes a \emph{flat parse tree in postorder}: each node holds only its
+kind, its token and the size of its subtree, so building the tree is one append per node and nodes hold no pointers.
+A separate \emph{check pass} resolves names and types. Functions with untyped parameters are generic and are compiled
+once for each combination of argument types, as C++ templates are.
+
+\subsection{Ordinary code: SSA construction and lowering}
+\label{sec:classical}
+
+Lowering builds SSA directly from the checked tree. Each variable maps to the SSA value it currently holds; an
+\texttt{if} returns values through \texttt{scf.if}, whose results act as $\phi$-nodes; loop variables become block
+arguments of \texttt{scf.while}; and \texttt{break}, \texttt{continue} and early \texttt{return}, which structured
+regions cannot express as jumps, become boolean flags.
+
+The \texttt{nova} dialect is defined in TableGen. Tensor operations declare per-value memory effects
+(\texttt{MemAlloc}, \texttt{MemRead}, \texttt{MemWrite}), and operations that can fail at run time declare an effect
+on a dedicated \texttt{runtime\_error} resource. This lets MLIR's standard passes (common-subexpression elimination,
+loop-invariant code motion, canonicalization) optimize tensor code without reordering or removing an operation whose
+error the program could observe. Integer division by zero, undefined behavior in LLVM, is an explicit check that
+canonicalization removes when the divisor is a nonzero constant. Dialect conversion then maps tensors to pointers and
+each operation to a call into a C runtime, and MLIR's standard conversions produce the \texttt{llvm} dialect. The
+result is compiled ahead of time to an executable, or compiled in memory with LLVM's ORC JIT and run, which lets a
+sandboxed cloud IDE run programs without writing a file.
+
+\subsection{Memory known at compile time}
+\label{sec:memory}
+
+Running out of GPU memory is one of the most common ways a training job fails, and it is usually discovered only at
+run time. In the \texttt{nova} dialect sizes are SSA values, so a shape analysis can express each tensor's size as a
+formula of the program's sizes, and a liveness analysis finds the point where the most bytes are alive. The result is
+each function's peak memory as a formula (\texttt{nova-compile --memory-report}).
+
+A program states its budget, such as \texttt{@memory(80 GiB)}. The compiler gives one of three answers: the budget
+\emph{fits} for every size the program allows; it \emph{does not fit}, a compile error naming the peak and the
+tensors alive there; or it \emph{cannot tell} because a size is unknown, in which case it inserts a run-time check
+before the allocation that could exceed it.
+
+Training needs gradients, so automatic differentiation is a compiler pass (\texttt{--nova-autodiff}) that writes the
+backward pass out in the dialect, with the same gradients as the interpreter. A training step over budget is then made
+to fit in two ways. \emph{Recomputation} keeps some activations and recomputes others during the backward pass, as in
+gradient checkpointing~\cite{chen2016}. \emph{Micro-batching} splits the batch: because the peak is a formula of the
+batch size, the compiler solves it for the largest batch that fits. Quantum programs count against the same budget,
+since a statevector of $n$ qubits needs $2^n \times 16$ bytes.
+
+\subsection{Quantum circuits: the \texttt{qnova} dialect}
+\label{sec:quantum}
+
+\paragraph{Qubits as SSA values.} In \texttt{qnova} every gate consumes its qubit values and produces new ones. A
+Nova variable holding a qubit is rebound to the new value after each gate, using the same SSA construction as for
+ordinary variables; a qubit flowing through an \texttt{if} becomes the \texttt{if}'s result:
+
+\begin{lstlisting}[language=MLIR]
+%bit, %a1 = qnova.measure %a0
+// the corrected qubit: the if's result is a phi of the circuit's wire
+%c1 = scf.if %bit -> (!qnova.qubit) {
+  %x = qnova.x %c0
+  scf.yield %x : !qnova.qubit
+} else {
+  scf.yield %c0 : !qnova.qubit
+}
+\end{lstlisting}
+
+\paragraph{No-cloning as an IR rule.} A quantum state cannot be copied~\cite{wootters1982}, and we enforce this
+twice. The check pass rejects Nova code that would copy a state: assigning a qubit, passing one to a function, or
+giving one gate the same qubit twice. In the IR, a \texttt{LinearQubits} trait verifies that each qubit value is used
+at most once on every control-flow path. Any transformation that duplicated a qubit would fail verification at once.
+
+\paragraph{Native gates and optimization.} \texttt{--qnova-decompose} rewrites logical gates ($H$, $X$, $CX$,
+$CP(\theta)$, SWAP, \dots) into the machine's native set: Raman rotations $r(\theta,\phi)$, phase rotations
+$r_z(\theta)$, and the Rydberg controlled-$Z$. Because qubits are SSA values, the gate that last acted on a qubit is
+its value's defining operation, so peephole rules are local pattern matches: self-inverse gates cancel, consecutive
+rotations merge, and diagonal gates commute through $cz$. Gates that cannot affect any measurement are removed.
+
+\paragraph{Routing and scheduling.} Atoms sit on a grid of trap sites. When a $cz$ needs two atoms within range, the
+router \emph{moves an atom} with a tweezer rather than inserting SWAP gates. Operations are packed into layers of
+three kinds (Raman, Rydberg and move), and two $cz$ gates share a Rydberg layer only if their atoms are farther apart
+than the blockade radius. Each trap site is a scheduling resource, so no two atoms are placed on the same site.
+
+\paragraph{Timed hardware instructions.} A third dialect, \texttt{atom}, is the machine's instruction stream: atom
+loads, Raman pulses and phase shifts on sites, tweezer moves, and one global Rydberg pulse per layer, each with a
+start time and a duration.
+
+\paragraph{Simulation and interoperability.} The runtime includes a statevector simulator, parallelized with OpenMP
+on the CPU and implemented with one coalesced CUDA kernel per gate on the GPU. OpenQASM~3 is imported to and exported
+from \texttt{qnova} by \texttt{nova-translate}, so circuits from Qiskit or CUDA-Q enter the same pipeline.
+
+\subsection{Compiling for a described machine}
+\label{sec:machine}
+
+\paragraph{Machine files.} A JSON file describes the machine: its grid, its entangling and storage zones, the
+interaction and blockade radii, the tweezers' limits, timings and error rates. Every field is optional and checked.
+
+\paragraph{Grouped atom moves.} The tweezers of an acousto-optic deflector move whole rows and columns at once, as
+long as rows and columns keep their order. The compiler groups each layer's moves into such sweeps.
+
+\paragraph{Zones as register allocation.} Two-qubit gates happen only in the entangling zone, which has few slots;
+the rest of the atoms wait in storage. We treat the slots as registers and storage as memory. When a slot is needed,
+the atom whose next use is furthest in the future goes back to storage, which is Belady's rule for
+caches~\cite{belady1966}.
+
+\paragraph{Fidelity budgets.} Each operation has an error rate, and idle atoms lose coherence over time. The
+logarithm of a circuit's fidelity is a sum over its operations, like bytes in a memory budget, so a
+\texttt{@fidelity(0.95)} budget is checked the same way: a circuit below it is a compile error that says where the
+fidelity is lost.
+
+\paragraph{Gradients.} \texttt{qpu.gradient(energy(theta))} computes exact gradients with the parameter-shift
+rule~\cite{mitarai2018,schuld2019}: each parameter's derivative is the difference of two runs with the parameter
+shifted by $\pm\pi/2$. The compiler writes these runs out. Shifted runs that share their beginning keep the state
+after the shared part instead of recomputing it, the same keep-or-recompute choice as in Section~\ref{sec:memory}.
+
+\subsection{GPU kernels in Nova}
+\label{sec:kernels}
+
+A function marked \texttt{@kernel} runs once per program of a launch grid and works on blocks of values, as in
+Triton. Blocks are typed (\texttt{Block<int>}, \texttt{Block<float>}, \texttt{Block<bool>}), and the check pass
+enforces the rules: block sizes are constant powers of two, masks are \texttt{bool}, and kernels are launched, not
+called. Listing~\ref{lst:matvec} shows a matrix-vector product.
+
+\begin{lstlisting}[language=Nova, caption={A matrix-vector product in Nova, one row per program and 1024 columns per
+step: the shape of the language model's projections.}, label=lst:matvec]
+@kernel
+def matvec(Tensor w, Tensor x, Tensor y, int rows, int cols):
+    Block<int> r = tile.program_id(0) + tile.arange(0, 1)
+    Block<int> c0 = tile.arange(0, 1024)
+    Block<float> acc = tile.zeros(1)
+    for (int c = 0; c < cols; c += 1024):
+        Block<int> cc = c + c0
+        Block<float> wb = tile.load(w, tile.column(r) * cols + tile.row(cc), tile.column(r) < rows and tile.row(cc) < cols)
+        acc = acc + tile.sum(wb * tile.row(tile.load(x, cc, cc < cols)), 1)
+    tile.store(y, r, acc, r < rows)
+\end{lstlisting}
+
+Kernels lower to a \texttt{tile} dialect (\texttt{program\_id}, \texttt{arange}, masked \texttt{load} and
+\texttt{store}, \texttt{expand\_dims}, \texttt{broadcast}, \texttt{dot}, reductions, with loops as \texttt{scf.for}),
+which is then written out as Triton IR. We write the IR as text on purpose: Triton ships its own version of LLVM, so
+linking against it would tie the compiler to one Triton release. A NumPy interpreter of the emitted Triton IR runs
+every kernel on the CPU in continuous integration, so kernels are checked for correctness without a GPU.
+
+On this path we wrote a matrix multiplication (FP32, and TF32 on tensor cores), FlashAttention's forward
+pass~\cite{flashattention}, and decoding attention that reads keys and values through a paged cache's block
+tables~\cite{vllm}. The largest program is a complete Llama decoder step, the forward pass of one token, in 13
+kernels: the embedding lookup, the projections (with RMSNorm, SwiGLU or the residual add folded in), rotary position
+embedding together with the write into the paged KV cache, decoding attention split along the sequence and its
+combination~\cite{flashdecoding}, and the choice of the next token in two stages. Nothing in a step depends on the
+host, so a step's launches are recorded once as a CUDA graph and replayed for each token. A \texttt{tile.load\_bf16}
+operation reads 16-bit weights and widens them to FP32, so a model's weights can be stored in bf16 at half the bytes
+with unchanged arithmetic.
+
+For serving, a second set of kernels decodes a batch of sequences in one step. Each sequence has its own position,
+token and block table in one shared paged cache, so sequences can join and leave between steps. A projection's
+program takes one row of weights and 16 sequences, so a step reads every weight once for the whole batch instead of
+once per sequence. On the CPU, three sequences that join the batch at different steps match NovaLM decoding each
+one alone, at every position. NovaLM serves requests with these kernels: a request joins the batch when a slot and
+enough cache blocks are free, its prompt is fed one token per step while others generate, and a finished request
+returns its slot and blocks. Each batch size's step is captured once as a CUDA graph. A projection is a matrix
+product: each program computes a $16 \times 16$ tile of rows by sequences with \texttt{tile.dot}, in exact FP32.
+
+\subsection{Language models and vector search}
+\label{sec:libraries}
+
+\paragraph{NovaLM.} A Rust library with no dependencies. It stores a model's weights in one memory-mapped file and
+runs Llama-architecture inference, checked against Hugging Face \texttt{transformers}. Its KV cache is paged, as in
+vLLM~\cite{vllm}: blocks of 16 positions, shared between requests with the same prompt and copied only when written.
+A scheduler serves requests within a memory budget. For reinforcement learning, rollouts of one prompt share its
+cache, and the sampler's log-probabilities equal the trainer's exactly. NovaLM's GPU forward pass loads the Nova
+kernels of Section~\ref{sec:kernels} and launches them through the CUDA driver API.
+
+\paragraph{NovaDB.} An HNSW~\cite{hnsw} vector database in Rust, with a memory-mapped file format, int8 compression,
+deletes and tag filters. Its index size is a formula like a tensor's, so it counts against \texttt{@memory} budgets.
+
+\paragraph{In Nova.} \texttt{vdb\_open}, \texttt{vdb\_add} and \texttt{vdb\_search} work in the interpreter and in
+compiled code, where the compiler lowers them to runtime calls; \texttt{lm\_open}, \texttt{lm\_generate} and
+\texttt{lm\_embed} work in the interpreter. An example program embeds passages, stores them in NovaDB, retrieves the
+closest ones to a question and answers from them (retrieval-augmented generation).
+
+\subsection{Collectives and data parallelism}
+\label{sec:collectives}
+
+Distributed training needs collectives: all-reduce (every GPU ends with the sum of all GPUs' buffers),
+reduce-scatter (GPU $i$ ends with chunk $i$ of the sum) and all-gather. We implement them as a ring~\cite{ringallreduce}:
+the buffer is cut into $N$ chunks, and at reduce-scatter step $s$ GPU $i$ sends chunk $(i - s - 1) \bmod N$ to GPU
+$i + 1$, which adds it into its own copy; after $N - 1$ steps GPU $i$ holds the full sum of chunk $i$, and an
+all-gather of $N - 1$ steps passes the finished chunks on. Each GPU moves $2(N - 1)/N$ of the buffer whatever $N$ is.
+The schedule is plain C, checked on the CPU in continuous integration for 1 to 8 ranks on integer data, so the
+result is exact. The transport is CUDA in one process that drives every GPU: a kernel on the receiving GPU reads its
+neighbor's chunk directly over NVLink (peer access), in pieces of 4\,MB so that adding one piece overlaps receiving
+the next, with an event per piece and rank ordering each read after the write it needs. NCCL~\cite{nccl} is the
+reference, opened at run time.
+
+\paragraph{Data parallelism.} \texttt{nova-compile --data-parallel=N} runs a training program as $N$ ranks, each on
+$1/N$ of every step's rows, with the gradients summed over the ranks. Two passes decide everything. The first runs
+before autodiff: the micro-batching analysis (Section~\ref{sec:memory}) proves that the step's gradient is the sum
+of its rows' gradients, and rank $r$ then takes its slice of the data, scales a mean loss by its share, and after the
+backward sums its gradients over the ranks. Autodiff then differentiates the sharded step. The second pass runs after
+autodiff, where each weight's gradient is a series of accumulations and the last is where it is final: in that order
+the gradients are gathered into buckets (25\,MiB by default), and each bucket's sum starts where it fills, while the
+rest of the backward pass runs. This is the schedule PyTorch's DDP~\cite{ddp} finds with hooks at run time, read here
+off the IR, and the compiler reports each bucket. Compiled tensor code runs on the CPU, so the ranks are threads, each
+with a communication thread that sums buckets by the ring's schedule on host memory, one barrier per step.
+
+\paragraph{Sharding chosen by the budget.} ZeRO~\cite{zero} observes that each rank's optimizer step needs only a
+share of the gradient's sum and of the optimizer's state: rank $r$ keeps $1/N$ of the state (stage 1) and of each
+gradient (stage 2), the gradients are reduce-scattered and the updated shares all-gathered, the same bytes as one
+all-reduce. Nova gains \texttt{adam\_step}, Adam with PyTorch's defaults, whose two moments are the state to shard;
+interpreter and runtime perform the same operations in the same order, so they agree exactly. With a memory budget for
+each rank, a pass compiles copies of the program at stages 1 and 2, reads each one's peak from the same analysis the
+budgets use (a stage-2 gradient counts whole from its first accumulation to the sync, a share after), and takes the
+first stage that fits, explaining the choice. It first checks that sharding is legal: no weight's gradient is read,
+and no weight is read between the optimizer's steps, when each rank has updated only its share. At stage 3 each rank
+keeps only a share of each weight too: a pass after autodiff inserts a gather of the whole weight before every op that
+reads it, in the forward and the backward pass, and the reference counting that frees tensors frees each gather after
+its one use. ZeRO-3's gather-and-free schedule thus follows from SSA and reference counting, with no scheduler. The
+weight's own gradient $a^\top g$ reads only its shape, so it gets no gather.
+
+\paragraph{Tensor parallelism.} Under \texttt{--tensor-parallel=N} each rank holds blocks of the weights. As in
+GSPMD~\cite{gspmd}, every value is whole, split along a dimension, or partial (the whole is the ranks' sum), and a
+pass on the \texttt{nova} dialect, before autodiff, propagates layouts through the program and inserts an all-gather
+or an all-reduce where an operation needs a whole tensor. Where a column-split activation meets an unsplit weight, a
+cost model compares splitting the weight by rows (an all-reduce of the product) with gathering the activation, by
+bytes moved; given the first layer split by columns, it splits the second by rows, the split Megatron-LM~\cite{megatron}
+writes by hand. With no annotation at all, the pass tries each weight's row and column split, propagates each, and
+keeps the plan leaving each rank the least of the weights, then the fewest bytes moved; on the test network it finds
+the same split. Autodiff differentiates through the collectives, which are each other's adjoints (an all-reduce's
+gradient is its result's; an all-gather's, the rank's block of it), so the weight gradients need no communication.
+
+% ===============================================================================================================
+\section{Experimental Procedure}
+\label{sec:method}
+
+Correctness comes first and performance second. Every result in Section~\ref{sec:results} is produced by a script in
+the repository and, except for GPU timings, by continuous integration on every change.
+
+\paragraph{Differential testing.} Every program in the test suite and benchmark set is compiled to a native
+executable and also run by the reference interpreter. Output, errors and exit status must match.
+
+\paragraph{Every compiled circuit simulated.} For each benchmark circuit, the probabilities of the compiled native
+circuit, and of the timed hardware program executed site by site, must equal those of the circuit as written.
+
+\paragraph{Independent cross-checks.} Circuits are exported to OpenQASM~3 and simulated by Qiskit; Qiskit's random
+circuits are imported and run at every level. Quantum gradients are compared with central differences. GPU kernels
+are compared with NumPy on the CPU (through the Triton IR interpreter) and with PyTorch on the GPU. The language
+model's GPU forward pass is compared with NovaLM's CPU forward pass at every step, and NovaLM's CPU forward pass with
+\texttt{transformers}.
+
+\paragraph{GPU measurements.} On an NVIDIA A100-SXM4-80GB on Arizona State University's SOL cluster, after a warm-up
+run, with Triton~3.2 and PyTorch~2.6. Kernel times come from NVIDIA Nsight Systems. The language model is
+SmolLM2-135M~\cite{smollm2} (30 layers, hidden size 576, 9 query heads on 3 KV heads), decoding greedily from a fixed
+prompt; tokens per second count every step, prompt included.
+
+\paragraph{Robustness.} The front end is fuzzed with libFuzzer under AddressSanitizer and UndefinedBehaviorSanitizer
+on every change.
+
+% ===============================================================================================================
+\section{Results}
+\label{sec:results}
+
+\subsection{Native code}
+
+Table~\ref{tab:classical} compares compiled code with the interpreter. Call-heavy and loop-heavy code speeds up by two
+orders of magnitude and lands close to C, because MLIR and LLVM see ordinary SSA integer code. Recursion that does
+little work per call (\texttt{fibonacci}) gains least, because the interpreter already caches the results of pure
+recursive functions.
+
+\begin{table}[h]
+\centering
+\caption{Native code compiled through MLIR and LLVM against Nova's interpreter, and against equivalent C. Median of 7
+runs, process start included.}
+\label{tab:classical}
+\begin{tabular}{lrrrr}
+\toprule
+Benchmark & Interpreter & Nova native & Speed-up & C, \texttt{clang -O2} \\
+\midrule
+\texttt{calls} (naive $\mathit{fib}(30)$, 1.3M calls) & 633 ms & 2.9 ms & \textbf{215$\times$} & 2.5 ms \\
+\texttt{int\_loop} (3M iterations)                     & 159 ms & 1.0 ms & \textbf{157$\times$} & 2.1 ms \\
+\texttt{fibonacci} ($\mathit{fib}(35)$)                &  53 ms &  26 ms & 2.1$\times$         &  34 ms \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+All 60 programs that compile natively behave exactly as the interpreter does. Differential testing found two real
+bugs: the interpreter printed a tensor's handle instead of its elements, and integer division by zero was undefined
+behavior in the generated LLVM IR. Both are fixed.
+
+\subsection{Memory budgets}
+
+The memory report gives exact peaks for programs with constant sizes and formulas otherwise; for example, the
+largest batch of a training step that fits in 80\,GiB is solved from its peak's formula. For quantum programs, the
+compiler knows the number of qubits alive at once and allocates the whole statevector before the first gate. On the
+A100 this matters: growing a statevector from 31 to 32 qubits needs the old and new states at once, 96\,GiB, more than
+the GPU has, while the 64\,GiB final state fits. Allocated once, the 32-qubit circuit runs, with 65{,}965\,MiB in use
+at its peak; grown qubit by qubit, it runs out of memory.
+
+\subsection{Quantum circuits}
+
+Table~\ref{tab:quantum} reports circuits compiled for the neutral-atom machine. The quantum Fourier transform
+followed by its inverse is the identity, and the optimizer reduces it from 764 native gates to 4. Random circuits,
+with little structure to exploit, still lose 15--27\% of their gates. All compiled circuits and their hardware
+programs give the same probabilities as the circuits as written.
+
+\begin{table}[h]
+\centering
+\caption{Benchmark circuits compiled for the neutral-atom machine. Gate and move times are those of the timed
+hardware program, without the final readout.}
+\label{tab:quantum}
+\small\setlength{\tabcolsep}{4pt}
+\begin{tabular}{lrrrrrrrr}
+\toprule
+Circuit & Qubits & Native & Compiled & Saved & Moves & Layers & Gate time & Move time \\
+\midrule
+GHZ                     & 12 &   57 &  45 & 21\%          &  7 &  26 &  10.9\,$\mu$s &   80.0\,$\mu$s \\
+QFT, then its inverse   &  8 &  764 &   4 & \textbf{99\%} &  0 &   1 &   1.0\,$\mu$s &    0 \\
+random, 120 gates       &  8 &  483 & 355 & \textbf{27\%} & 26 & 244 & 109.5\,$\mu$s &  725.2\,$\mu$s \\
+random, 300 gates       & 12 & 1026 & 867 & 15\%          & 72 & 496 & 219.3\,$\mu$s & 1727.4\,$\mu$s \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\paragraph{Moving atoms dominates run time.} Moves take 3--8 times as long as all the gates together, so on this
+machine model routing, not gate count, decides the run time. This motivated the zone allocator: Belady's rule halves
+the number of moves on QFT-8 and on random circuits. On a chain of CX gates it makes the circuit slower, because a
+returning atom must wait for a slot to be vacated; we report this case rather than hide it.
+
+\paragraph{A bug only the hardware program revealed.} Running the timed hardware program site by site exposed a
+scheduler bug in which two atoms were moved onto the same trap site in one layer. The logical and native circuits
+were correct, so gate-level checks could not see it. Treating each site as a scheduling resource fixed it.
+
+\paragraph{Agreement with Qiskit.} Qiskit's independent simulator agrees with NovaQuantum in \textbf{all 88
+comparisons}.
+
+\paragraph{Gradients.} Parameter-shift gradients match central differences, and gradient descent with them finds the
+ground state of the test Hamiltonian. Keeping the state after the shared part of the shifted runs saves 35\% of the
+gates at 16 qubits.
+
+\paragraph{GPU statevector simulator.} On the A100 the GPU simulator matches the CPU to $10^{-17}$ and sustains
+\textbf{1.6\,TB/s, 77--81\% of the GPU's peak memory bandwidth}. At 20--24 qubits it is \textbf{256--529$\times$
+faster than one CPU core} and 21--37$\times$ faster than 16 cores; a 28-qubit circuit of 695 gates runs in 3.1\,s.
+
+\subsection{GPU kernels written in Nova}
+
+Table~\ref{tab:kernels} compares Nova's kernels with PyTorch on the A100. Every kernel matches PyTorch within its
+tolerance. Vector addition runs at PyTorch's bandwidth, and the FP32 matrix multiplication reaches 81\% of cuBLAS at
+$4096^3$, as a hand-pipelined CUDA kernel written earlier in the project does. The TF32 matrix multiplication and the
+FP32 attention reach only a third of their references; both need larger tiles than the current kernels use. The TF32
+attention is faster than PyTorch's FP32 attention because it uses tensor cores, so that comparison is not like for
+like. Decoding attention over a paged cache moves 548\,GB/s, against 79\,GB/s for gathering the cache into one tensor
+and calling PyTorch's attention.
+
+\begin{table}[h]
+\centering
+\caption{Nova's kernels against PyTorch on an NVIDIA A100. Best of a few launch configurations for each.}
+\label{tab:kernels}
+\small\setlength{\tabcolsep}{4pt}
+\begin{tabular}{llrrr}
+\toprule
+Kernel & Problem & Nova & Reference & Ratio \\
+\midrule
+add & 64M floats & 1730 GB/s & PyTorch 1754 GB/s & 99\% \\
+matmul, FP32 & $4096^3$ & 15.4 TFLOP/s & cuBLAS 19.0 & 81\% \\
+matmul, TF32 & $4096^3$ & 42.3 TFLOP/s & cuBLAS TF32 131.7 & 32\% \\
+attention, FP32, 16 heads of 64 & $N = 1024$ & 5.5 TFLOP/s & SDPA 16.6 & 33\% \\
+attention, TF32 & $N = 4096$ & 57.3 TFLOP/s & SDPA, FP32 21.5 & 266\% \\
+decode, 32 sequences, GQA 32/8 & 8192 context & 548 GB/s & gather + SDPA 79 GB/s & 690\% \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{A language model on the GPU}
+
+The Llama kernels give NovaLM's CPU logits to within $4 \times 10^{-6}$ (relative) at every step on SmolLM2-135M,
+and generation on the GPU alone produces exactly the CPU's tokens. Table~\ref{tab:llm} shows how the speed was raised
+step by step, each step chosen from a profile.
+
+\begin{table}[h]
+\centering
+\caption{SmolLM2-135M decoding on one A100 with kernels written in Nova. Every version produces exactly the CPU's
+tokens. ``Graph'' replays each token's launches as one CUDA graph.}
+\label{tab:llm}
+\small
+\begin{tabular}{lrrr}
+\toprule
+Version & Launches per token & Tokens/s & With graph \\
+\midrule
+NovaLM on the CPU, one thread & & 57 & \\
+One kernel per operation & 483 & 72.3 & \\
+Kernels fused; next token chosen on the GPU & 214 & 155.3 & 161.5 \\
+Each program reads 1024 columns per step & 214 & 349.0 & 384.3 \\
+Next token in two stages & 214 & 357.0 & 393.4 \\
+Block shapes chosen by a sweep against cuBLAS & 215 & 437.2 & 517.0 \\
+RMSNorm computed once, not in every program & 246 & 532.1 & 629.1 \\
+Attention split along the sequence & 276 & 588.0 & 729.6 \\
+RoPE and the KV-cache write in one kernel & 246 & \textbf{609.9} & 742.3 \\
+The same, bf16 weights & 246 & 603.4 & \textbf{750.2} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The profile explains each step. The first version was bound by launch overhead: 483 launches per token. Fusing the
+kernels removed half of them, but the CUDA graph then gained only 4\%, which showed that the remaining time was
+spent inside the kernels, waiting on memory. Giving each program 1024 columns per step instead of 64 more than
+doubled the speed. A sweep of 24 block shapes, each checked against NumPy and timed against cuBLAS, found shapes that
+match or beat cuBLAS's matrix-vector product on every projection. Applying them showed that recomputing RMSNorm in
+thousands of small programs cost more than a separate launch: the output layer took 275\,$\mu$s with the norm inside
+and 76\,$\mu$s without. Finally, attention used only 9 programs, one per head, on a GPU with 108 multiprocessors;
+splitting each head's sequence into parts gave 16\% more. Merging the two small kernels that rotate keys and
+write them into the cache saved 2\,$\mu$s per layer; with the CUDA graph, where launches were already cheap, that
+was 2\%.
+
+At 742 tokens per second a token takes 1.35\,ms. Reading every FP32 weight once takes about 0.36\,ms at the A100's
+bandwidth, so the model runs at about a quarter of the hardware's limit.
+
+Reading the weights as bf16 halves the bytes but gained only 2\% (750 against 738 tokens per second in the same job).
+The profile shows why. The projections' times barely changed: the gate and up projection took 9.9\,$\mu$s reading
+7.1\,MB in FP32 and 9.6\,$\mu$s reading 3.5\,MB in bf16. At this model's size each kernel's time is mostly a fixed
+cost (even a kernel that does almost nothing takes 2\,$\mu$s), and with 246 kernels per token that cost dominates.
+The output layer is the exception: in FP32 it reads 113\,MB at 1.48\,TB/s, near the A100's peak, but in bf16 only
+760\,GB/s, probably because the block shape chosen for FP32 gives each thread an 8-byte bf16 load instead of a
+16-byte one. Two lessons follow. A small model decoding one sequence is bound by latency, not bandwidth, so the next
+large gain needs fewer and larger kernels, not fewer bytes. And a change of element type needs its own search of
+block shapes.
+
+\paragraph{Serving a batch.} With the batched kernels, NovaLM served 32 requests of different lengths on the A100,
+each giving exactly its CPU tokens at every batch size. The first version reached 1,323 tokens per second at a batch
+of up to 32, twelve times its throughput at a batch of one. A step was slow, though (9\,ms at a batch of one,
+against 1.35\,ms for the single-sequence kernels), because each projection program took one row of weights and
+re-read every sequence's input for it. As $16 \times 16$ matrix-product tiles the projections reached 3,228 tokens
+per second at a batch of up to 32, 4.3 times the single-sequence kernels. The profile then showed projections with
+few rows leaving most of the GPU idle (a 576-row projection is 36 tiles on 108 multiprocessors) and inputs loaded
+with a stride. Projections with few rows are now split along their columns (split-K, the parts summed by a second
+kernel), and inputs are loaded along their contiguous axis and transposed in registers by a new
+\texttt{tile.trans} operation; that reached 3,782 tokens per second. The output layer, at a batch of 32, was then
+bound by FP32 arithmetic on the ordinary units, so the batched projections now run on tensor cores in Triton's
+``tf32x3'' precision: each input is split into a TF32 high part and a remainder, and three tensor-core products give
+close to FP32 accuracy, where plain TF32 would change the tokens. With them NovaLM served the 32 requests at 6,411
+tokens per second, $8.6\times$ the single-sequence kernels, every request still giving exactly its CPU tokens
+(logits within $1.2 \times 10^{-5}$). Prompts are then processed in one pass: a step is a list of rows, each one token of
+one sequence, so a new request's whole prompt joins a step as rows of the same tensor-core products, the keys and
+values of all its rows are written before any row attends (each row attending up to its own position, which makes
+the prompt causal within itself), and only each sequence's last row goes through the output layer. With prompts
+in one pass the first token comes 11 times sooner at a batch of one (3.35\,ms against 36.9\,ms), and the 32 requests
+are served at 7,294 tokens per second, $9.8\times$ the single-sequence kernels, each giving exactly its CPU tokens. The first run
+also caught a bookkeeping bug in the scheduler: when a request finished and the last slot moved into its place, the
+moved sequence received the finished one's token. It is fixed, and a CPU test now checks that a batch gives every
+request the same tokens as alone.
+
+\paragraph{Against PyTorch.} Table~\ref{tab:reference} compares the same model on the same A100 in PyTorch~2.6.
+Hugging Face \texttt{transformers}~4.57, run the usual way in eager PyTorch, launches hundreds of small operations
+from Python each step and decodes about 40 tokens per second. Its own compiled path fails on these versions (its
+cache update counts as a mutated input, so CUDA graphs are skipped), so, as gpt-fast does, we wrote the decoding step
+out in PyTorch on the same weights, with a static KV cache and the next token chosen on the device, and ran it
+eagerly, as one CUDA graph, and compiled by \texttt{torch.compile} (TorchInductor's own Triton kernels) and then
+captured as one CUDA graph, the strongest single-sequence PyTorch path. Every FP32 configuration produces the same
+tokens as ours. Nova's kernels are $1.64\times$ as fast as the best PyTorch path in FP32 and $1.39\times$ in bf16. In
+bf16 PyTorch also computes in bf16 and its text drifts, whereas our bf16 path reads bf16 weights into FP32 arithmetic
+and keeps the CPU's tokens.
+
+\begin{table}[h]
+\centering
+\caption{SmolLM2-135M decoding on one A100, tokens per second per decoding step. Every FP32 row produces the same
+tokens.}
+\label{tab:reference}
+\small
+\begin{tabular}{lrr}
+\toprule
+Configuration & FP32 & bf16 \\
+\midrule
+\texttt{transformers}, eager \texttt{generate} & 38.3 & 41.2 \\
+PyTorch decoding step, eager & 41.3 & 38.5 \\
+PyTorch decoding step, one CUDA graph & 299.8 & 294.3 \\
+PyTorch decoding step, \texttt{torch.compile}, one CUDA graph & 452.0 & 539.9 \\
+\textbf{Nova's kernels (NovaLM), one CUDA graph} & \textbf{742.3} & \textbf{750.2} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Collectives and data parallelism}
+
+Table~\ref{tab:collectives} gives bus bandwidth (NCCL's measure: the data each link carried per second) on one SOL
+node with four A100-SXM4-80GB, every pair joined by four NVLinks. Every result, ours and NCCL's, equals the expected
+sum element by element. On two GPUs the ring is level with NCCL: about 70\% of the pair's 100\,GB/s at 1\,GB, and
+faster from 1 to 4\,MB. On four GPUs it stays near 75\,GB/s while NCCL reaches 221: a ring sends only to its next
+neighbor, so it can use 4 of each GPU's 12 NVLinks, whereas NCCL runs several rings over different links at once.
+Running several rings, and a protocol for small buffers, where NCCL is faster below 1\,MB on four GPUs, are the next
+steps. The first run reported NCCL wrong at mid sizes; the fault was our check, which filled buffers with a
+\texttt{cudaMemcpy} from pageable memory that can return before the copy lands, while both libraries run on
+non-blocking streams.
+
+\begin{table}[h]
+\centering
+\caption{Bus bandwidth (GB/s) of the ring and of NCCL on 2 and 4 A100s joined by NVLink. Every result is exact.}
+\label{tab:collectives}
+\small
+\begin{tabular}{llrrrr}
+\toprule
+Operation & Size & Ring, 2 & NCCL, 2 & Ring, 4 & NCCL, 4 \\
+\midrule
+all-reduce & 1\,MB & 24.7 & 18.7 & 14.1 & 27.2 \\
+all-reduce & 16\,MB & 65.0 & 57.8 & 69.1 & 127.5 \\
+all-reduce & 1\,GB & 68.5 & 73.9 & 75.0 & 221.1 \\
+reduce-scatter & 1\,GB & 69.7 & 63.7 & 75.6 & 206.7 \\
+all-gather & 1\,GB & 69.2 & 66.6 & 75.6 & 205.3 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\paragraph{Data parallelism.} A two-layer network trained on 64 rows gives, at 2, 4 and 8 ranks and with every
+bucket size, the losses and weights of one rank on the whole batch to the last digit printed; each of 4 ranks needs
+32{,}136 bytes at its peak against 67{,}336, as it holds a quarter of the activations. Continuous integration runs the
+ranks under ThreadSanitizer, which found the one race of the first version: every rank set the program's file name
+at the start of its \texttt{main}.
+
+\paragraph{Tensor parallelism.} Training a two-layer network with a bias and Adam, its first weight split by columns,
+gives one rank's weights to the last digit at 2, 4 and 8 ranks, with each rank's peak falling from 93{,}448 bytes to
+51{,}336, 30{,}280 and 19{,}752; the compiler's own choice of split gives the same numbers and memory.
+
+\paragraph{Sharding.} Table~\ref{tab:zero} gives each rank's peak for Adam training on 4 ranks. Every stage gives one
+rank's weights to the last digit, and every measured peak equals the predicted one; given a budget of 36\,000,
+32\,000 or 30\,000 bytes per rank, the compiler chooses stage 1, 2 or 3, and below every stage it takes the stage that
+needs least and recomputation.
+
+\begin{table}[h]
+\centering
+\caption{Each rank's peak memory, predicted and measured, for Adam training of a small network on 4 ranks.}
+\label{tab:zero}
+\small
+\begin{tabular}{lr}
+\toprule
+Configuration & Peak per rank (bytes) \\
+\midrule
+one rank, whole batch & 76{,}040 \\
+4 ranks, data parallel & 40{,}840 \\
+4 ranks, ZeRO stage 1 (optimizer state sharded) & 34{,}312 \\
+4 ranks, ZeRO stage 2 (gradients too) & 31{,}048 \\
+4 ranks, ZeRO stage 3 (weights too) & 27{,}784 \\
+4 ranks, stage 3 and recomputation & 25{,}736 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{NovaLM and NovaDB}
+
+NovaLM's logits match \texttt{transformers} to $2.2 \times 10^{-5}$ on SmolLM2-135M. Its paged KV cache gives the
+same results as a contiguous one, bit for bit, and serves 12 requests of mixed lengths in 49\,MiB instead of
+135\,MiB, because a contiguous cache must reserve the longest possible context for every request. Eight samples of
+one prompt share its cache: 19.7\,MiB and 7.95\,s, against 78.8\,MiB and 40.3\,s without sharing.
+
+NovaDB's HNSW index reaches a recall@10 of 0.951 on 100{,}000 clustered 128-dimensional vectors while searching
+22.6 times faster than exact search. Int8 compression reduces that index from 62.6\,MiB to 26.0\,MiB with recall near
+0.97.
+
+\subsection{Robustness of the front end}
+
+In a 10-minute run, the fuzzer executed 387{,}899 inputs with no crash, hang or sanitizer report. An earlier run found
+a crash in released code (a class defined twice made the check pass read past an array); it is fixed and kept as a
+regression input.
+
+% ===============================================================================================================
+\section{Production Tooling}
+\label{sec:tooling}
+
+A compiler is used through its error messages. Every error and warning goes through one diagnostics engine as a
+stable code, a source range, a message, notes and fixes, printed in the \texttt{file:line:col:} form editors read, or
+as JSON for tools. After a syntax error the parser replaces the failed statement with an error node and continues at
+the next one, so one run reports every mistake without cascades. Run-time errors point at the failing expression and
+show the calls that led to it.
+
+\texttt{nova-lsp}, a Language Server Protocol implementation, is linked with the same front end, so the editor shows
+exactly the compiler's errors; a full re-analysis per edit takes under a millisecond on the example programs. It
+backs two VS Code extensions, published on the Visual Studio Marketplace and tested inside a real editor in
+continuous integration.
+
+% ===============================================================================================================
+\section{Discussion and Limitations}
+
+The native path does not yet cover all of Nova: classes, containers and module imports run only in the interpreter,
+and the \texttt{lm\_*} functions are not yet available in compiled code. Quantum circuits with classical feedback
+compile to native gates but are not yet scheduled into hardware instructions. The machine's timing and error model is
+configurable but not calibrated against a specific device, so absolute times and fidelities illustrate trade-offs
+rather than predict hardware runs. On the GPU, the TF32 matrix multiplication and FP32 attention need larger tiles,
+and the batched decoding kernels are checked on the CPU but not yet measured on the GPU; driving them from NovaLM's
+scheduler, and processing prompts in one pass on tensor cores, are the next steps. The model measured is small (135M parameters), which
+makes launch latency a larger share of the time than it would be for a larger model.
+
+% ===============================================================================================================
+\section{Conclusion}
+
+NovaQuantum shows that one SSA-based compiler on MLIR and LLVM can serve a statically typed, Python-syntax language
+for machine learning, quantum circuits for neutral-atom hardware, and GPU kernels. Representing qubits as SSA values
+makes no-cloning a verifiable rule and turns circuit optimization into local rewrites. Describing the machine in a
+file lets classic compiler techniques, register allocation and budgets, apply to atoms and fidelity. Expressing sizes
+as SSA values lets the compiler prove that a program fits in memory. Kernels written in the same language run a
+complete language model on a GPU, token for token identical to the CPU, at 742 tokens per second, $1.64\times$ the
+fastest PyTorch path on the same GPU. Throughout, checking against independent references caught real bugs that
+testing at one level could not. Future work includes batched serving on the GPU, fewer and larger fused kernels for
+single-sequence decoding, larger tiles for tensor cores, calibrated machine models, scheduling of circuits with
+classical feedback, and wider native coverage of the language.
+
+% ===============================================================================================================
+\begin{thebibliography}{99}
+
+\bibitem{mlir} C.~Lattner, M.~Amini, U.~Bondhugula, A.~Cohen, A.~Davis, J.~Pienaar, R.~Riddle, T.~Shpeisman,
+N.~Vasilache, and O.~Zinenko. MLIR: Scaling compiler infrastructure for domain specific computation. In
+\emph{Proc.\ IEEE/ACM International Symposium on Code Generation and Optimization (CGO)}, 2021.
+
+\bibitem{llvm} C.~Lattner and V.~Adve. LLVM: A compilation framework for lifelong program analysis and
+transformation. In \emph{Proc.\ CGO}, 2004.
+
+\bibitem{cytron1991} R.~Cytron, J.~Ferrante, B.~K.~Rosen, M.~N.~Wegman, and F.~K.~Zadeck. Efficiently computing
+static single assignment form and the control dependence graph. \emph{ACM Transactions on Programming Languages and
+Systems}, 13(4):451--490, 1991.
+
+\bibitem{chen2016} T.~Chen, B.~Xu, C.~Zhang, and C.~Guestrin. Training deep nets with sublinear memory cost.
+arXiv:1604.06174, 2016.
+
+\bibitem{wootters1982} W.~K.~Wootters and W.~H.~Zurek. A single quantum cannot be cloned. \emph{Nature},
+299:802--803, 1982.
+
+\bibitem{saffman2010} M.~Saffman, T.~G.~Walker, and K.~M{\o}lmer. Quantum information with Rydberg atoms.
+\emph{Reviews of Modern Physics}, 82(3):2313--2363, 2010.
+
+\bibitem{bluvstein2022} D.~Bluvstein et al. A quantum processor based on coherent transport of entangled atom
+arrays. \emph{Nature}, 604:451--456, 2022.
+
+\bibitem{bluvstein2024} D.~Bluvstein et al. Logical quantum processor based on reconfigurable atom arrays.
+\emph{Nature}, 626:58--65, 2024.
+
+\bibitem{belady1966} L.~A.~Belady. A study of replacement algorithms for a virtual-storage computer. \emph{IBM
+Systems Journal}, 5(2):78--101, 1966.
+
+\bibitem{mitarai2018} K.~Mitarai, M.~Negoro, M.~Kitagawa, and K.~Fujii. Quantum circuit learning. \emph{Physical
+Review A}, 98:032309, 2018.
+
+\bibitem{schuld2019} M.~Schuld, V.~Bergholm, C.~Gogolin, J.~Izaac, and N.~Killoran. Evaluating analytic gradients on
+quantum hardware. \emph{Physical Review A}, 99:032331, 2019.
+
+\bibitem{openqasm3} A.~Cross et al. OpenQASM 3: A broader and deeper quantum assembly language. \emph{ACM
+Transactions on Quantum Computing}, 3(3), 2022.
+
+\bibitem{qiskit} A.~Javadi-Abhari et al. Quantum computing with Qiskit. arXiv:2405.08810, 2024.
+
+\bibitem{cuquantum} H.~Bayraktar et al. cuQuantum SDK: A high-performance library for accelerating quantum science.
+In \emph{Proc.\ IEEE International Conference on Quantum Computing and Engineering (QCE)}, 2023.
+
+\bibitem{triton} P.~Tillet, H.~T.~Kung, and D.~Cox. Triton: An intermediate language and compiler for tiled neural
+network computations. In \emph{Proc.\ ACM SIGPLAN International Workshop on Machine Learning and Programming
+Languages (MAPL)}, 2019.
+
+\bibitem{flashattention} T.~Dao, D.~Y.~Fu, S.~Ermon, A.~Rudra, and C.~R{\'e}. FlashAttention: Fast and
+memory-efficient exact attention with IO-awareness. In \emph{Advances in Neural Information Processing Systems
+(NeurIPS)}, 2022.
+
+\bibitem{flashdecoding} T.~Dao, D.~Haziza, F.~Massa, and G.~Sizov. Flash-Decoding for long-context inference.
+Stanford CRFM blog, October 2023.
+
+\bibitem{vllm} W.~Kwon, Z.~Li, S.~Zhuang, Y.~Sheng, L.~Zheng, C.~H.~Yu, J.~E.~Gonzalez, H.~Zhang, and I.~Stoica.
+Efficient memory management for large language model serving with PagedAttention. In \emph{Proc.\ ACM Symposium on
+Operating Systems Principles (SOSP)}, 2023.
+
+\bibitem{hnsw} Y.~A.~Malkov and D.~A.~Yashunin. Efficient and robust approximate nearest neighbor search using
+hierarchical navigable small world graphs. \emph{IEEE Transactions on Pattern Analysis and Machine Intelligence},
+42(4):824--836, 2020.
+
+\bibitem{ringallreduce} P.~Patarasuk and X.~Yuan. Bandwidth optimal all-reduce algorithms for clusters of
+workstations. \emph{Journal of Parallel and Distributed Computing}, 69(2):117--124, 2009.
+
+\bibitem{nccl} NVIDIA. NCCL: the NVIDIA Collective Communications Library. \url{https://github.com/NVIDIA/nccl}.
+
+\bibitem{ddp} S.~Li, Y.~Zhao, R.~Varma, O.~Salpekar, P.~Noordhuis, T.~Li, A.~Paszke, J.~Smith, B.~Vaughan,
+P.~Damania, and S.~Chintala. PyTorch Distributed: Experiences on accelerating data parallel training. \emph{Proc.\
+VLDB Endowment}, 13(12):3005--3018, 2020.
+
+\bibitem{zero} S.~Rajbhandari, J.~Rasley, O.~Ruwase, and Y.~He. ZeRO: Memory optimizations toward training trillion
+parameter models. In \emph{Proc.\ International Conference for High Performance Computing, Networking, Storage and
+Analysis (SC)}, 2020.
+
+\bibitem{gspmd} Y.~Xu et al. GSPMD: General and scalable parallelization for ML computation graphs. arXiv:2105.04663,
+2021.
+
+\bibitem{megatron} M.~Shoeybi, M.~Patwary, R.~Puri, P.~LeGresley, J.~Casper, and B.~Catanzaro. Megatron-LM: Training
+multi-billion parameter language models using model parallelism. arXiv:1909.08053, 2019.
+
+\bibitem{smollm2} L.~B.~Allal et al. SmolLM2: When Smol goes big, data-centric training of a small language model.
+arXiv:2502.02737, 2025.
+
+\end{thebibliography}
+
+\end{document}

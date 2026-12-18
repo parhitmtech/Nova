@@ -1,0 +1,6 @@
+# A freed language model handle, used: a runtime error (R0014)
+ignite:
+    lm_write_tiny("lm_freed.nvw", 1)
+    int lm = lm_open("lm_freed.nvw")
+    lm_free(lm)
+    print(lm_tokens(lm, "hello"))

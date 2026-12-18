@@ -1,0 +1,26 @@
+# RUN: not nova-compile %s --emit=ttir 2>&1 | FileCheck %s
+#
+# What the check pass says about kernels (docs/KERNELS.md)
+
+# CHECK: errors.nova:[[@LINE+3]]:{{.*}} error[E0502]: a @kernel takes Tensor, int and float parameters, not double ('d')
+# CHECK: errors.nova:[[@LINE+2]]:{{.*}} error[E0504]: a @kernel returns nothing: it writes its results with tile.store
+@kernel
+def k(Tensor x, double d) -> int:
+    Block<int> o = tile.arange(0, 8)
+    # CHECK: errors.nova:[[@LINE+1]]:{{.*}} error[E0502]: argument 2 of 'tile.load' expects the offsets, a Block<int>, not int
+    Block<float> v = tile.load(x, 3)
+    # CHECK: errors.nova:[[@LINE+1]]:{{.*}} error[E0507]: block arithmetic needs int with int or float with float, not 'Block<int>' and 'Block<float>' (convert with float(x))
+    Block<float> w = o + v
+    # CHECK: errors.nova:[[@LINE+1]]:{{.*}} error[E0502]: 'tile.arange' takes constant bounds
+    Block<int> bad = tile.arange(0, d)
+    # CHECK: errors.nova:[[@LINE+1]]:{{.*}} error[E0511]: unknown tile method: tile.atomic_add() (program_id, arange, load, store, column, row, zeros, dot, dot_tf32, dot_tf32x3, max, sum, exp, sqrt, maximum, where, load_int, load_bf16, trans)
+    tile.atomic_add(v, v)
+
+def f() -> int:
+    # CHECK: errors.nova:[[@LINE+1]]:{{.*}} error[E0601]: 'tile.program_id' is for @kernel functions, which run on a GPU
+    int p = tile.program_id(0)
+    return p
+
+ignite:
+    # CHECK: errors.nova:[[@LINE+1]]:{{.*}} error[E0601]: 'k' is a @kernel: it is launched on a GPU, not called
+    k(ones(1, 1), 1.0)

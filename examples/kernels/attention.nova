@@ -1,0 +1,58 @@
+# FlashAttention's forward pass as a GPU kernel (docs/KERNELS.md, D3): softmax(Q K^T * scale) V for each head, without
+# ever holding the N x N matrix of scores. Each program takes 64 rows of Q of one head and walks the keys and values
+# 64 at a time, keeping per row a running maximum m and a running sum l of the exponentials (an online softmax):
+# when a new block raises a row's maximum, what was summed before is scaled down by exp(m_old - m_new). Q, K, V and
+# the output O are H x N x 64 (heads, then rows, then the head dimension, 64), row-major.
+#   nova-compile examples/kernels/attention.nova --emit=ttir --kernel=attention -o attention.ttir
+#   compiler/kernels/nova/run_kernel.py attention.ttir attention       on SOL, against PyTorch's attention
+
+@kernel
+def attention(Tensor q, Tensor k, Tensor v, Tensor o, int N, float scale):
+    int head = tile.program_id(1) * N * 64
+    Block<int> rows = tile.program_id(0) * 64 + tile.arange(0, 64)
+    Block<int> dims = tile.arange(0, 64)
+    Block<float> qb = tile.load(q, head + tile.column(rows) * 64 + tile.row(dims), tile.column(rows) < N)
+    Block<float> m = tile.zeros(64) - 1.0e30
+    Block<float> l = tile.zeros(64)
+    Block<float> acc = tile.zeros(64, 64)
+    for (int start = 0; start < N; start += 64):
+        Block<int> keys = start + tile.arange(0, 64)
+        # K transposed, 64 x 64 (dimensions by keys), loaded so: no transpose needed
+        Block<float> kt = tile.load(k, head + tile.row(keys) * 64 + tile.column(dims), tile.row(keys) < N)
+        Block<float> s = tile.dot(qb, kt, tile.zeros(64, 64)) * scale
+        s = tile.where(tile.row(keys) < N, s, -1.0e30)
+        Block<float> mnew = tile.maximum(m, tile.max(s, 1))
+        Block<float> p = tile.exp(s - tile.column(mnew))
+        Block<float> alpha = tile.exp(m - mnew)
+        l = l * alpha + tile.sum(p, 1)
+        Block<float> vb = tile.load(v, head + tile.column(keys) * 64 + tile.row(dims), tile.column(keys) < N)
+        acc = tile.dot(p, vb, acc * tile.column(alpha))
+        m = mnew
+    tile.store(o, head + tile.column(rows) * 64 + tile.row(dims), acc / tile.column(l), tile.column(rows) < N)
+
+# The same with its two products on tensor cores (TF32)
+@kernel
+def attention_tf32(Tensor q, Tensor k, Tensor v, Tensor o, int N, float scale):
+    int head = tile.program_id(1) * N * 64
+    Block<int> rows = tile.program_id(0) * 64 + tile.arange(0, 64)
+    Block<int> dims = tile.arange(0, 64)
+    Block<float> qb = tile.load(q, head + tile.column(rows) * 64 + tile.row(dims), tile.column(rows) < N)
+    Block<float> m = tile.zeros(64) - 1.0e30
+    Block<float> l = tile.zeros(64)
+    Block<float> acc = tile.zeros(64, 64)
+    for (int start = 0; start < N; start += 64):
+        Block<int> keys = start + tile.arange(0, 64)
+        Block<float> kt = tile.load(k, head + tile.row(keys) * 64 + tile.column(dims), tile.row(keys) < N)
+        Block<float> s = tile.dot_tf32(qb, kt, tile.zeros(64, 64)) * scale
+        s = tile.where(tile.row(keys) < N, s, -1.0e30)
+        Block<float> mnew = tile.maximum(m, tile.max(s, 1))
+        Block<float> p = tile.exp(s - tile.column(mnew))
+        Block<float> alpha = tile.exp(m - mnew)
+        l = l * alpha + tile.sum(p, 1)
+        Block<float> vb = tile.load(v, head + tile.column(keys) * 64 + tile.row(dims), tile.column(keys) < N)
+        acc = tile.dot_tf32(p, vb, acc * tile.column(alpha))
+        m = mnew
+    tile.store(o, head + tile.column(rows) * 64 + tile.row(dims), acc / tile.column(l), tile.column(rows) < N)
+
+ignite:
+    print("attention and attention_tf32 are kernels: compile them with nova-compile --emit=ttir")

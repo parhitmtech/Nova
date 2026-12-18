@@ -1,0 +1,24 @@
+# RUN: nova-compile %s --memory-budget=320000 --run | FileCheck %s --check-prefix=FITS
+# RUN: not nova-compile %s --memory-budget=300KiB --run 2>&1 | FileCheck %s --check-prefix=OVER
+# RUN: not nova-compile %s --memory-budget=lots --run 2>&1 | FileCheck %s --check-prefix=WRONG
+#
+# A memory budget: the program compiles if the compiler can show it fits, and is an error, before it runs, if not
+
+# FITS: 0.500000
+# OVER-NOT: 0.500000
+# OVER: budget.nova:[[@LINE+11]]:{{.*}}: error: the program can need 320000 bytes (312.5 KiB) here, over its budget of 307200 bytes (300.0 KiB)
+# OVER-NOT: see current operation
+# OVER: note: 80000 bytes (78.1 KiB) of it is this tensor
+# OVER-NOT: 0.500000
+# WRONG: error: --memory-budget takes a size such as 8GiB
+
+def train(int steps) -> double:
+    Tensor w = ones(100, 100)
+    Tensor g = ones(100, 100)
+    for (int i = 0; i < steps; i += 1):
+        # the peak: w, g, g * 0.01 and the new w
+        w = w - g * 0.01
+    return w[0, 0]
+
+ignite:
+    print(train(50))

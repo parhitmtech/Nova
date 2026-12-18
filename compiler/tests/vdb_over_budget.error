@@ -1,0 +1,2 @@
+runtime error[R0013]
+vdb_add: adding it would take the index to 63 bytes, over its budget of 42

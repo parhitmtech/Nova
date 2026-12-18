@@ -10,6 +10,8 @@ add_mlir_library(NovaLower
 
     LINK_LIBS PUBLIC
     MLIRNova
+    MLIRQNova
+    MLIRTile
     MLIRArithDialect
     MLIRFuncDialect
     MLIRSCFDialect

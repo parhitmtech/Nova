@@ -214,13 +214,115 @@ the LICM safety rules, broadcasting through `MatmulPlan`, and the kernel steps. 
   `nova.add_scalar`, in the interpreter's forms (`t / k` is `t * (1 / k)`), so both round alike. A program without
   tensors compiles to a native binary: `--convert-nova-to-runtime` turns nova ops into calls to a C runtime, and
   `nova-opt --nova-to-llvm` then runs MLIR's own conversions to the llvm dialect, for `mlir-translate` and `clang`.
-  Next: tensors through the runtime, and a test that runs each program both ways and compares the output.
+  Tensors too: `!nova.tensor<f64>` becomes a pointer to the runtime's tensor, through function signatures, calls and
+  `scf` (MLIR's structural type conversions), and the runtime computes, prints and fails as the interpreter does.
+  `nova-compile prog.nova -o prog` does it all in one process. Integer `/` and `%` check their divisor
+  (`nova.check_divisor`, dropped for a constant divisor) and wrap `INT_MIN / -1` as the interpreter does, where
+  LLVM's `sdiv` is undefined; an op that can raise a runtime error writes a `nova.runtime_error` resource, so no
+  pass removes or moves it. `utils/difftest.py` runs every program both ways in CI: all 28 test and benchmark
+  programs that compile natively match the interpreter's stdout, stderr and exit status, and it found two bugs
+  (the interpreter's `print(t)` printed a tensor's handle; integer division by zero was undefined natively). Native
+  code is 2–215× faster than the interpreter and on par with the same program in C (`utils/benchmark.py`).
+  Next: classes, strings and containers through the runtime, and the tensor checks as their own ops.
 - Frames, variable lifetimes and memory (phase 6) come from the dialect's lowering instead of slot ranges.
+
+**Q. Quantum circuits for a neutral-atom machine (NovaQuantum, [QUANTUM.md](QUANTUM.md)).** Done: the `qnova`
+dialect, with qubits as SSA values (linear, verified: no-cloning) and logical and native neutral-atom gates;
+`--qnova-decompose`; canonicalizations (inverse pairs, merged rotations, diagonal gates commuted through `cz` and
+dropped where unobservable); `--qnova-schedule`, which places atoms, routes by moving them, and packs layers under
+the Rydberg blockade; `--qnova-stats`; a statevector simulator in the runtime; and `utils/qbench.py` in CI, which
+checks every benchmark circuit compiled against logical; and Nova syntax for circuits (`qubit`, `qpu.*` gates, classical
+feedback through `if` and loops), lowered by the same SSA construction as variables, with no-cloning checked in the
+language and, path by path, in the IR. Also done: the `atom` dialect of timed hardware instructions
+(`--qnova-to-atom`, `--atom-timing`, `nova-compile --hardware`), run by site on the simulator and checked against the
+logical circuit in CI. A CUDA statevector simulator too, a drop-in for the runtime, at 77–81% of an A100's peak
+memory bandwidth. And OpenQASM 3 in and out (`nova-translate`), with Qiskit as an outside check in CI. And the cloud IDE
+runs quantum programs and OpenQASM circuits in its sandbox, through `nova-compile --run` (LLVM's JIT). Next: gate
+fusion for small circuits (launch-bound), a move-aware router (moves dominate run time), qubits through functions,
+and a richer machine model.
 
 **D. A tile-level kernel language in Nova.** `kernel` functions that work on blocks of a tensor, as Triton's do:
 a program id, block pointers, masked loads and stores, and a block-level `dot`. They are checked by the check pass
 and lowered to Triton's own dialect (Triton IR), then compiled and run by Triton on SOL's GPUs, next to step A's
-kernels.
+kernels. Progress ([KERNELS.md](KERNELS.md)), D1 is done:
+- `@kernel` functions with a `tile` module (program ids, ranges, masked loads and stores, elementwise block
+  arithmetic, `Block<T>` checked by the check pass);
+- a `tile` MLIR dialect;
+- Triton IR written as text (`nova-compile --emit=ttir`), which Triton's own compiler takes to PTX in CI.
+
+D2 is done too: 2D blocks, `tile.dot` (FP32, or TF32 on tensor cores) and loops as `scf.for`. The matmul is
+written in Nova, and Triton software-pipelines it, on tensor cores for TF32. Its GPU timings against cuBLAS await
+a SOL run.
+
+D3 is done too: reductions, `exp`, `maximum` and `where`, and FlashAttention's forward pass written in Nova (an
+online softmax over keys streamed 64 at a time). A NumPy interpreter of Nova's Triton IR checks every kernel's
+numbers on the CPU in CI: attention matches exact attention to 8.7e-8.
+
+D4 is done too: decode attention over NovaLM's paged KV cache written in Nova. The keys and values are read through
+the block tables in NovaLM's layout, with grouped-query heads, and it matches plain attention to 2.9e-7 in the NumPy
+check.
+
+L7's CPU-checkable part is done: NovaLM's whole decode step written as Nova kernels (embed, RMSNorm, the projections,
+RoPE, the paged KV write, attention, SwiGLU, the residuals). They match NovaLM's own logits on SmolLM2-135M to
+2.6e-6, with the same next token at every position.
+
+NovaLM's side is written too (`src/gpu.rs`): the kernels as cubins, launched through the CUDA driver, which is opened
+at run time so NovaLM has no dependency on it. `novalm gpu-check` compares the GPU's forward pass with the CPU's.
+
+On an A100 (SOL) both ran:
+- **L7:** NovaLM's GPU path generates exactly the CPU's tokens (73 of 73, logits within 7.7e-6), at 72.8 tokens/s
+  against the CPU's 57.6, launch-bound at 483 launches a token.
+- **D1–D4:** every kernel matches PyTorch. Their speeds are in KERNELS.md §8.
+
+Fused since, with the next token chosen on the device, projections in the block shapes a sweep found fastest
+(KERNELS.md §7) and one CUDA graph a step, it runs at 742.3 tokens/s, 13x the CPU, with the CPU's tokens (750.2 with bf16 weights): 1.64x a PyTorch decoding
+step compiled by torch.compile and captured as a CUDA graph (452.0) on the same A100.
+
+**L7 is closed** (agreed finish line: bf16 weights, a reference measured on the same GPU, and 1,000 tokens/s in f32).
+The first two are met, and the reference is beaten by 1.64x. The third is not: at SmolLM2's size each of the 246
+kernels a token costs a few microseconds whatever it reads (bf16's half the bytes gained 2%), so 1,000 tokens/s needs
+fewer, larger kernels, which Triton makes hard without a grid-wide barrier. Left for later: a bf16 block-shape sweep
+(the output layer reads at half the bandwidth it should), larger fused kernels, and the kernel gaps (TF32 tile sizes,
+decode per KV head).
+
+**L8 is closed.** Batched serving on the GPU: `llama_batch.nova`'s step over a batch of rows (one token of one
+sequence each) in one shared paged pool; NovaLM's `gpu_batch.rs` admits requests within the pool, lets them join and
+leave between steps, feeds prompts whole (prefill) and replays decode steps as CUDA graphs. The projections are
+matrix products on tensor cores in tf32x3 (close to f32), split along their columns when they have few rows, with
+inputs turned by a new `tile.trans`. On an A100: 7,294 tokens/s at a batch of 32 (9.8x L7's single sequence), the
+first token 11x sooner with prefill, every request the CPU's tokens exactly. Left for later: folding split-K's sum
+(15% of the time) into the kernel that reads it, and FlashAttention for long prompts (prefill rows attend one by
+one).
+
+Now: **P1–P5**, distributed training and inference ([DISTRIBUTED.md](DISTRIBUTED.md)). Then **E**.
+
+**P1 is closed.** Collectives across the GPUs of one node by a ring of our own: the schedule in plain C, checked on
+the CPU in CI for 1 to 8 ranks, and a CUDA transport in which each GPU reads its neighbor's memory over NVLink, in
+pieces ordered by events. On SOL every result is exact, ours and NCCL's. On two A100s the ring matches NCCL (68.5
+against 73.9 GB/s for all-reduce at 1 GB); on four it reaches 75 GB/s against 221, since one ring uses 4 of each
+GPU's 12 NVLinks and NCCL runs several rings over different links. Left for later: several rings at once, and a
+protocol for small buffers.
+
+**P2 is closed.** Data parallelism in the language: `--data-parallel=N` runs a program as N ranks. A pass before
+autodiff splits each training step's rows across them, using micro-batching's proof that the step's gradient is the
+sum of its rows'; a pass after autodiff groups the gradients into buckets and starts each bucket's sum where its last
+gradient is final, while the backward pass goes on. The ranks are threads (compiled tensor code runs on the CPU),
+summing on P1's ring schedule. Two, four and eight ranks give one rank's weights to the last digit printed, each rank
+needing half the memory, and CI runs the ranks under ThreadSanitizer.
+
+**P3 is closed.** Memory budgets that choose ZeRO-style sharding. Nova gets `adam_step` (Adam, the same compiled and
+interpreted), whose moments are the state stage 1 shards. With a budget for each rank, a pass reads the peak of the
+program at stages 0, 1 and 2 from the analysis the budgets use and takes the first that fits; the runtime
+reduce-scatters the gradients, steps each rank's shares and gathers the weights, with the same communication as an
+all-reduce. Stage 3 shards the weights too: a pass after autodiff gathers each weight just before each op that reads
+it, and reference counting frees it just after, which is ZeRO-3's schedule. On 4 ranks every stage gives one rank's
+weights, and every measured peak is the predicted one (40,840, 34,312, 31,048 and 27,784 bytes per rank).
+
+**P4a is closed.** Tensor parallelism as compiler passes: `shard(w, dim)` names a split, or the compiler chooses one
+itself; a propagation on the `nova` dialect gives every value a layout (whole, split, partial), puts in all-gathers
+and all-reduces where layouts disagree, and chooses between splitting a weight and gathering an activation by bytes
+moved, which finds Megatron-LM's column-then-row split. Autodiff knows the collectives' gradients. On 2, 4 and 8 ranks
+the weights are one rank's. Next: **P4b**, NovaLM's decoder split across 3 GPUs on SOL.
 
 **E. A Triton backend for a simulated accelerator.**
 - A small accelerator defined for the project: a scratchpad memory, a DMA engine between it and main memory, a

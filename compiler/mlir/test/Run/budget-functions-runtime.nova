@@ -1,0 +1,25 @@
+# RUN: nova-compile %s -o %t.exe 2>&1 | FileCheck %s --check-prefix=WARN
+# RUN: not %t.exe 2>&1 | FileCheck %s
+# difftest: skip (the interpreter does not check @memory budgets)
+#
+# A function's budget the compiler cannot tell is checked as the program runs: each call of grow gets its own 100 KiB,
+# counted from what is in use when it is called, and a return gives the budget back.
+
+# WARN: budget-functions-runtime.nova:[[@LINE+17]]:{{.*}}: warning: cannot tell whether 'grow' fits its budget of 102400 bytes (100.0 KiB) in this call
+# CHECK: 1.000000
+# CHECK-NEXT: 1.000000
+# CHECK-NEXT: budget-functions-runtime.nova:[[@LINE+3]]: runtime error[R0012]: the tensor made here needs 320000 bytes, with 0 in use since 'grow' was called: over its budget of 102400 bytes
+@memory(100 KiB)
+def grow(int n) -> double:
+    Tensor a = ones(n, n)
+    return a[0, 0]
+
+ignite:
+    print(grow(10))
+    # 720000 bytes in main, which has no budget: grow's ended when it returned
+    Tensor big = ones(300, 300)
+    print(big[0, 0])
+    int m = 0
+    for (int i = 0; i < 4; i += 1):
+        m += 50
+    print(grow(m))

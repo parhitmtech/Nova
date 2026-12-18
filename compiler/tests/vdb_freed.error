@@ -1,0 +1,2 @@
+runtime error[R0013]
+vdb_len: 0 is not a vector database handle (never made, or freed)

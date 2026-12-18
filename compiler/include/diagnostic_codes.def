@@ -30,6 +30,7 @@ DIAG(ExpectedDefinition,      "E0204", Error, "expected a definition or the 'ign
 DIAG(ConditionParentheses,    "E0205", Error, "condition without parentheses")
 DIAG(ChainedComparison,       "E0206", Error, "chained comparison")
 DIAG(StatementAfterColon,     "E0207", Error, "compound statement after ':' on the same line")
+DIAG(InvalidBudget,           "E0208", Error, "invalid memory budget")
 
 // Files and modules
 DIAG(OrbitName,               "E0301", Error, "'orbit' without a module name")
@@ -81,6 +82,8 @@ DIAG(InvalidField,            "E0524", Error, "invalid field")
 DIAG(OverrideMismatch,        "E0525", Error, "method does not match the one it overrides")
 DIAG(InvalidAssignment,       "E0526", Error, "invalid assignment")
 DIAG(ContainerMethod,         "E0527", Error, "invalid use of a container method")
+DIAG(QubitCopy,               "E0528", Error, "quantum state copied (no-cloning)")
+DIAG(QubitNotSupported,       "E0529", Error, "qubit where it cannot go yet")
 
 // Not supported yet
 DIAG(NotLowered,              "E0601", Error, "not supported by this compiler yet")
@@ -97,6 +100,8 @@ DIAG(UseAfterFree,            "R0008", Error, "value used before it was set or a
 DIAG(MissingMethod,           "R0009", Error, "object's class has no such method")
 DIAG(ExecutionLimit,          "R0010", Error, "execution limit reached")
 DIAG(FileReadFailed,          "R0011", Error, "file could not be read")
+DIAG(VectorDbFailed,          "R0013", Error, "vector database operation failed")
+DIAG(LanguageModelFailed,     "R0014", Error, "language model operation failed")
 
 // Warnings
 DIAG(UnusedVariable,          "W0001", Warning, "unused variable")

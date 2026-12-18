@@ -1,0 +1,21 @@
+[package]
+name = "nova-native"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+description = "Nova's native libraries in one static library: NovaDB (vdb_*) and NovaLM (lm_*), with one copy of Rust's standard library"
+publish = false
+
+# Two Rust static libraries linked into one program would each bring Rust's standard library, and their symbols would
+# clash; this crate depends on both and is the one static library Nova links (libnova_native.a)
+[lib]
+crate-type = ["staticlib"]
+path = "src/lib.rs"
+
+[dependencies]
+novadb = { path = "../NovaDB" }
+novalm = { path = "../NovaLM" }
+
+[profile.release]
+opt-level = 3
+codegen-units = 1

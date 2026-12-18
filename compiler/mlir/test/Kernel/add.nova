@@ -1,0 +1,43 @@
+# RUN: nova-lower %s | FileCheck %s --check-prefix=TILE
+# RUN: nova-compile %s --emit=ttir -o %t.ttir && FileCheck %s --check-prefix=TTIR < %t.ttir
+# RUN: nova-compile %s --run | FileCheck %s --check-prefix=HOST
+#
+# A @kernel in Nova (docs/KERNELS.md): lowered to the tile dialect in Triton's types (Tensor parameters are pointers
+# to f32, ints i32, a double literal f32), written as Triton IR; the program around it compiles and runs without it.
+
+# TILE: func.func @add(%arg0: !tile.ptr<f32>, %arg1: !tile.ptr<f32>, %arg2: !tile.ptr<f32>, %arg3: i32) attributes {tile.kernel}
+# TILE: %[[PID:.*]] = tile.program_id 0
+# TILE: %[[BASE:.*]] = arith.muli %[[PID]], %{{.*}} : i32
+# TILE: %[[R:.*]] = tile.arange 0 to 1024 : tensor<1024xi32>
+# TILE: %[[S:.*]] = tile.splat %[[BASE]] : i32 -> tensor<1024xi32>
+# TILE: %[[O:.*]] = arith.addi %[[S]], %[[R]] : tensor<1024xi32>
+# TILE: %[[M:.*]] = arith.cmpi slt, %[[O]], %{{.*}} : tensor<1024xi32>
+# TILE: %[[A:.*]] = tile.load %arg0[%[[O]]] mask %[[M]]
+# TILE: %[[B:.*]] = tile.load %arg1[%[[O]]] mask %[[M]]
+# TILE: %[[SUM:.*]] = arith.addf %[[A]], %[[B]] : tensor<1024xf32>
+# TILE: %[[TWO:.*]] = arith.constant 2.000000e+00 : f32
+# TILE: %[[TS:.*]] = tile.splat %[[TWO]] : f32 -> tensor<1024xf32>
+# TILE: %[[V:.*]] = arith.mulf %[[SUM]], %[[TS]]
+# TILE: tile.store %arg2[%[[O]]], %[[V]] mask %[[M]]
+# TILE-LABEL: func.func @main()
+
+# TTIR: tt.func public @add(%arg0: !tt.ptr<f32> {tt.divisibility = 16 : i32}
+# TTIR: tt.get_program_id x : i32
+# TTIR: tt.make_range {end = 1024 : i32, start = 0 : i32} : tensor<1024xi32>
+# TTIR: tt.load
+# TTIR: tt.store
+# TTIR-NOT: @main
+
+# HOST: kernels compile with --emit=ttir
+
+@kernel
+def add(Tensor x, Tensor y, Tensor out, int n):
+    int pid = tile.program_id(0)
+    Block<int> offsets = pid * 1024 + tile.arange(0, 1024)
+    Block<bool> inside = offsets < n
+    Block<float> a = tile.load(x, offsets, inside)
+    Block<float> b = tile.load(y, offsets, inside)
+    tile.store(out, offsets, (a + b) * 2.0, inside)
+
+ignite:
+    print("kernels compile with --emit=ttir")

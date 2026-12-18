@@ -1,0 +1,5 @@
+# vdb_* arguments are checked before the program runs: a vector must be a Tensor, a metric a string
+ignite:
+    int db = vdb_flat(3, 2)
+    int id = vdb_add(db, 7)
+    Tensor hits = vdb_search(db, zeros(1, 3))

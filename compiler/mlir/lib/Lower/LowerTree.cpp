@@ -42,17 +42,24 @@
 #include "Nova/LowerTree.h"
 
 #include <cstdlib>
+#include <fstream>
+#include <sstream>
 #include <string>
 
 #include "check.h"  // the front end: the parse tree and the check pass's result
+#include "diagnostics.h"
+#include "interner.h"  // names: a string literal's text
 #include "lexer.h"  // token kinds
 
 #include "Nova/NovaOps.h"
+#include "QNova/QNovaOps.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/UB/IR/UBOps.h"
+#include "Tile/TileOps.h"
 #include "mlir/IR/Builders.h"
+#include "mlir/IR/Verifier.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/DenseSet.h"
 
@@ -104,6 +111,18 @@ class Lowerer
 
         void function(uint32_t d, uint32_t body, const std::vector<uint32_t>& params, const Signature& sig);
 
+        // A @kernel (docs/KERNELS.md): the tile dialect, in Triton's types (int i32, float f32, Tensor !tile.ptr<f32>)
+        bool is_kernel(uint32_t d);
+        void kernel(uint32_t d, uint32_t body, const std::vector<uint32_t>& params, const Signature& sig);
+        void kernel_statement(uint32_t n);
+        mlir::Value kernel_expr(uint32_t n);
+        mlir::Value kernel_binary(uint32_t n, TokenType op, mlir::Value l, mlir::Value r);
+        mlir::Value kernel_call(uint32_t n);
+        mlir::Type kernel_type(uint32_t n, TypeId t);
+        void kernel_loop(uint32_t n);
+        mlir::Value kernel_broadcast(uint32_t n, mlir::Value v, mlir::RankedTensorType to);
+        bool kernel_common(uint32_t n, llvm::MutableArrayRef<mlir::Value> vs);  // all broadcast to one shape
+
         void block(uint32_t n);
         void statements(const std::vector<uint32_t>& list, size_t i);
         void unless(const std::vector<uint32_t>& flags, const std::vector<uint32_t>& list, size_t i);
@@ -128,10 +147,14 @@ class Lowerer
         mlir::Value logical(uint32_t n);
         mlir::Value arithmetic(uint32_t n, TokenType op, mlir::Value left, mlir::Value right, mlir::Type t);
         mlir::Value compare(uint32_t n, TokenType op, mlir::Value left, mlir::Value right);
+        mlir::Value int_divide(uint32_t n, mlir::Value a, mlir::Value b, bool remainder);  // a / b or a % b
         mlir::Value tensor_arith(uint32_t n, TokenType op, mlir::Value left, mlir::Value right);  // a tensor on a side
         mlir::Value negate(uint32_t n, mlir::Value t);  // -t, a new tensor
         llvm::SmallVector<mlir::Value> call(uint32_t n);  // the values it gives: none, one, or several
         llvm::SmallVector<mlir::Value> builtin(uint32_t n, llvm::StringRef name, const std::vector<uint32_t>& args);
+        llvm::SmallVector<mlir::Value> vdb(uint32_t n, llvm::StringRef name, const std::vector<uint32_t>& args);
+        llvm::SmallVector<mlir::Value> quantum(uint32_t n, llvm::StringRef gate, const std::vector<uint32_t>& args);
+        bool qpu_call(uint32_t n);  // whether n is a call qpu.gate(...)
         bool subscript(uint32_t n, mlir::Value& t, llvm::SmallVector<mlir::Value>& at);  // t[i, j]: t, and i, j
         mlir::Value to_index(uint32_t n, mlir::Value v);  // an int as a size or subscript
         mlir::Value convert(uint32_t n, mlir::Value v, mlir::Type to);
@@ -165,6 +188,7 @@ mlir::Type Lowerer::type(TypeId t)
         case TypeKind::Double:  return builder.getF64Type();
         case TypeKind::Bool:    return builder.getI1Type();
         case TypeKind::Tensor:  return nova::TensorType::get(builder.getContext(), builder.getF64Type());
+        case TypeKind::Qubit:   return qnova::QubitType::get(builder.getContext());
         default:                return nullptr;
     }
 }
@@ -248,6 +272,8 @@ mlir::OwningOpRef<mlir::ModuleOp> Lowerer::run(std::string& errorOut)
     {
         std::vector<uint32_t> kids = tree.children(d);
         if (tree.kind(d) == NodeKind::Ignite) function(d, kids[0], {}, Signature{});  // func.func @main()
+        else if (tree.kind(d) == NodeKind::FunctionDecl && is_kernel(d))
+            kernel(d, kids.back(), tree.children(kids[0]), in.signatures.at(d));
         else if (tree.kind(d) == NodeKind::FunctionDecl)  // children: ParamList, ReturnTypes if written, Block
         {
             if (!in.signatures.at(d).generic) function(d, kids.back(), tree.children(kids[0]), in.signatures.at(d));
@@ -281,6 +307,13 @@ void Lowerer::function(uint32_t d, uint32_t body, const std::vector<uint32_t>& p
     results.clear();
     if (!lower_types(d, sig.params, ins) || !lower_types(d, sig.returns, results)) return;
     auto f = builder.create<mlir::func::FuncOp>(loc(d), symbol(d, copy), builder.getFunctionType(ins, results));
+    for (uint32_t k : tree.children(d))  // @memory(80 GiB): its bytes, for --nova-function-budgets (the parser checked them)
+    {
+        if (tree.kind(k) == NodeKind::Memory)
+            f->setAttr("nova.memory", builder.getI64IntegerAttr(*memory_bytes(*tree.tokens, tree.nodes[k].token)));
+        if (tree.kind(k) == NodeKind::Fidelity)  // @fidelity(0.9): for --atom-fidelity
+            f->setAttr("nova.fidelity", builder.getF64FloatAttr(*fidelity_value(*tree.tokens, tree.nodes[k].token)));
+    }
     mlir::Block* entry = f.addEntryBlock();
     builder.setInsertionPointToStart(entry);
 
@@ -296,6 +329,458 @@ void Lowerer::function(uint32_t d, uint32_t body, const std::vector<uint32_t>& p
     llvm::SmallVector<mlir::Value> out;
     for (size_t k = 0; k < results.size(); k++) out.push_back(values[ret_value(k)]);
     builder.create<mlir::func::ReturnOp>(loc(d), out);
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// @kernel functions (docs/KERNELS.md). A kernel runs on a GPU, compiled by Triton, so it is lowered in Triton's
+// terms: a func.func marked tile.kernel; Tensor parameters are pointers to their f32 data, int is i32 and float f32
+// (Triton's index and value types; a double literal in a kernel is f32 too). A Block<T> is a builtin tensor of the
+// block's size, which tile.arange fixes; a scalar meeting a block is splat to it, and blocks of shapes N x 1 and 1 x M
+// are broadcast to N x M. A for loop counting up by a step is an scf.for that carries the variables its body
+// assigns (the accumulator of a matmul), as Triton's loops are.
+
+bool Lowerer::is_kernel(uint32_t d)
+{
+    for (uint32_t k : tree.children(d))
+        if (tree.kind(k) == NodeKind::Kernel) return true;
+    return false;
+}
+
+mlir::Type Lowerer::kernel_type(uint32_t n, TypeId t)
+{
+    const Type& ty = in.types[t];
+    switch (ty.kind)
+    {
+        case TypeKind::Int:     return builder.getI32Type();
+        case TypeKind::Float:
+        case TypeKind::Double:  return builder.getF32Type();
+        case TypeKind::Bool:    return builder.getI1Type();
+        case TypeKind::Tensor:  return tile::PtrType::get(builder.getContext(), builder.getF32Type());
+        default:                fail(n, "a value of type " + type_name(in, t) + " in a kernel"); return nullptr;
+    }
+}
+
+void Lowerer::kernel(uint32_t d, uint32_t body, const std::vector<uint32_t>& params, const Signature& sig)
+{
+    llvm::SmallVector<mlir::Type> ins;
+    for (size_t k = 0; k < sig.params.size(); k++)
+    {
+        mlir::Type t = kernel_type(params[k], sig.params[k]);
+        if (!t) return;
+        ins.push_back(t);
+    }
+    auto f = builder.create<mlir::func::FuncOp>(loc(d), symbol(d, NoInstance), builder.getFunctionType(ins, {}));
+    f->setAttr("tile.kernel", builder.getUnitAttr());
+    mlir::Block* entry = f.addEntryBlock();
+    builder.setInsertionPointToStart(entry);
+    values.clear();
+    for (size_t k = 0; k < params.size(); k++) values[in.refs[params[k]]] = entry->getArgument(k);
+    for (uint32_t s : tree.children(body))
+    {
+        kernel_statement(s);
+        if (!ok()) return;
+    }
+    builder.create<mlir::func::ReturnOp>(loc(d));
+}
+
+void Lowerer::kernel_statement(uint32_t n)
+{
+    std::vector<uint32_t> kids = tree.children(n);
+    switch (tree.kind(n))
+    {
+        case NodeKind::VarDecl:  // Block<int> offsets = ...: a value, as any variable
+        {
+            if (kids.size() != 2)
+            {
+                fail(n, "a kernel variable without a value");
+                return;
+            }
+            mlir::Value v = kernel_expr(kids[1]);
+            if (ok()) values[in.refs[n]] = v;
+            return;
+        }
+        case NodeKind::Assign:
+            if (tree.kind(kids[0]) != NodeKind::Name)
+            {
+                fail(n, "this assignment in a kernel");
+                return;
+            }
+            if (mlir::Value v = kernel_expr(kids[1]); ok()) values[in.refs[kids[0]]] = v;
+            return;
+        case NodeKind::CompoundAssign:  // x += v is x = x + v
+        {
+            static const TokenType ops[] = {PLUS, MINUS, MULT, DIV};
+            if (tree.kind(kids[0]) != NodeKind::Name)
+            {
+                fail(n, "this assignment in a kernel");
+                return;
+            }
+            mlir::Value old = kernel_expr(kids[0]), v = kernel_expr(kids[1]);
+            if (!ok()) return;
+            mlir::Value now = kernel_binary(n, ops[tree.token(n).kind - PLUSEQ], old, v);
+            if (ok()) values[in.refs[kids[0]]] = now;
+            return;
+        }
+        case NodeKind::For:
+            kernel_loop(n);
+            return;
+        case NodeKind::ExprStatement:
+            kernel_expr(kids[0]);
+            return;
+        case NodeKind::Pass:
+            return;
+        default:
+            fail(n, "this statement in a kernel (for loops counting up, assignments, tile calls)");
+            return;
+    }
+}
+
+mlir::Value Lowerer::kernel_expr(uint32_t n)
+{
+    if (!ok()) return nullptr;
+    std::vector<uint32_t> kids = tree.children(n);
+    std::string text(tree.spelling(n));
+    switch (tree.kind(n))
+    {
+        case NodeKind::IntLiteral:
+            return builder.create<mlir::arith::ConstantOp>(loc(n), builder.getI32IntegerAttr(int32_t(std::strtoll(text.c_str(), nullptr, 10))));
+        case NodeKind::FloatLiteral:
+            return builder.create<mlir::arith::ConstantOp>(loc(n), builder.getF32FloatAttr(float(std::strtod(text.c_str(), nullptr))));
+        case NodeKind::BoolLiteral:
+            return builder.create<mlir::arith::ConstantOp>(loc(n), builder.getBoolAttr(tree.token(n).kind == TRUE));
+        case NodeKind::Name:
+        {
+            auto v = values.find(in.refs[n]);
+            if (v == values.end()) return fail(n, "'" + text + "' here");
+            return v->second;
+        }
+        case NodeKind::Paren:
+            return kernel_expr(kids[0]);
+        case NodeKind::Unary:
+        {
+            mlir::Value x = kernel_expr(kids[0]);
+            if (!ok()) return nullptr;
+            if (tree.token(n).kind == NOT) return fail(n, "'not' in a kernel");
+            mlir::Type e = mlir::getElementTypeOrSelf(x.getType());
+            if (e.isF32()) return builder.create<mlir::arith::NegFOp>(loc(n), x);
+            mlir::Value zero = builder.create<mlir::arith::ConstantOp>(loc(n), builder.getI32IntegerAttr(0));
+            return kernel_binary(n, MINUS, zero, x);
+        }
+        case NodeKind::Binary:
+        {
+            mlir::Value l = kernel_expr(kids[0]);
+            mlir::Value r = kernel_expr(kids[1]);
+            if (!ok()) return nullptr;
+            return kernel_binary(n, tree.token(n).kind, l, r);
+        }
+        case NodeKind::Call:
+            return kernel_call(n);
+        default:
+            return fail(n, "this expression in a kernel");
+    }
+}
+
+// for (int k = a; k < b; k += step): an scf.for on i32 from a to b, the variables the body assigns carried through it
+void Lowerer::kernel_loop(uint32_t n)
+{
+    std::vector<uint32_t> kids = tree.children(n);  // the start, the condition, the step, Block
+    uint32_t start = kids[0], cond = kids[1], step = kids[2], body = kids[3];
+    std::vector<uint32_t> c = tree.children(cond), s = tree.children(step);
+    bool counting = tree.kind(start) == NodeKind::VarDecl && tree.children(start).size() == 2 &&
+                    tree.kind(cond) == NodeKind::Binary && tree.token(cond).kind == LESS &&
+                    tree.kind(c[0]) == NodeKind::Name && in.refs[c[0]] == in.refs[start] &&
+                    tree.kind(step) == NodeKind::CompoundAssign && tree.token(step).kind == PLUSEQ &&
+                    tree.kind(s[0]) == NodeKind::Name && in.refs[s[0]] == in.refs[start];
+    if (!counting)
+    {
+        fail(n, "this loop in a kernel: a kernel's loop counts up, for (int k = a; k < b; k += step)");
+        return;
+    }
+    mlir::Value lb = kernel_expr(tree.children(start)[1]), ub = kernel_expr(c[1]), st = kernel_expr(s[1]);
+    if (!ok()) return;
+    std::vector<uint32_t> vars = assigned(first(body), body + 1);  // the variables from before the loop it changes
+    llvm::SmallVector<mlir::Value> inits;
+    for (uint32_t v : vars) inits.push_back(values[v]);
+    auto loop = builder.create<mlir::scf::ForOp>(loc(n), lb, ub, st, inits);
+    mlir::Block* b = loop.getBody();
+    mlir::OpBuilder::InsertionGuard guard(builder);
+    if (b->mightHaveTerminator()) builder.setInsertionPoint(b->getTerminator());
+    else builder.setInsertionPointToEnd(b);
+    values[in.refs[start]] = loop.getInductionVar();
+    for (size_t i = 0; i < vars.size(); i++) values[vars[i]] = loop.getRegionIterArgs()[i];
+    for (uint32_t st2 : tree.children(body))
+    {
+        kernel_statement(st2);
+        if (!ok()) return;
+    }
+    if (!vars.empty())
+    {
+        llvm::SmallVector<mlir::Value> out;
+        for (uint32_t v : vars) out.push_back(values[v]);
+        builder.create<mlir::scf::YieldOp>(loc(n), out);
+    }
+    for (size_t i = 0; i < vars.size(); i++) values[vars[i]] = loop.getResult(i);
+    values.erase(in.refs[start]);  // k is the loop's own
+}
+
+// v as a block of shape 'to': a scalar splat, a block's axes of size 1 broadcast
+mlir::Value Lowerer::kernel_broadcast(uint32_t n, mlir::Value v, mlir::RankedTensorType to)
+{
+    auto from = llvm::dyn_cast<mlir::RankedTensorType>(v.getType());
+    mlir::Type element = mlir::getElementTypeOrSelf(v.getType());
+    auto target = mlir::RankedTensorType::get(to.getShape(), element);
+    if (!from) return builder.create<tile::SplatOp>(loc(n), target, v);
+    if (from.getShape() == to.getShape()) return v;
+    return builder.create<tile::BroadcastOp>(loc(n), target, v);
+}
+
+// Several values broadcast to one block shape, each axis the largest of theirs (1 broadcasts); scalars splat
+bool Lowerer::kernel_common(uint32_t n, llvm::MutableArrayRef<mlir::Value> vs)
+{
+    llvm::SmallVector<int64_t> shape;
+    for (mlir::Value v : vs)
+    {
+        auto t = llvm::dyn_cast<mlir::RankedTensorType>(v.getType());
+        if (!t) continue;
+        if (shape.empty()) shape.assign(t.getShape().begin(), t.getShape().end());
+        else if (int64_t(shape.size()) != t.getRank())
+        {
+            fail(n, "blocks of different ranks (make a 1D block 2D with tile.column or tile.row)");
+            return false;
+        }
+        else
+            for (int64_t i = 0; i < t.getRank(); i++)
+            {
+                int64_t a = shape[i], b = t.getDimSize(i);
+                if (a != b && a != 1 && b != 1)
+                {
+                    fail(n, "blocks whose shapes do not broadcast (" + std::to_string(a) + " and " + std::to_string(b) + ")");
+                    return false;
+                }
+                shape[i] = std::max(a, b);
+            }
+    }
+    if (shape.empty()) return true;
+    auto to = mlir::RankedTensorType::get(shape, builder.getF32Type());
+    for (mlir::Value& v : vs) v = kernel_broadcast(n, v, to);
+    return true;
+}
+
+// Elementwise, a scalar splat to the block's shape and N x 1 with 1 x M broadcast to N x M; int ops are signed
+// (Triton's ints are i32)
+mlir::Value Lowerer::kernel_binary(uint32_t n, TokenType op, mlir::Value l, mlir::Value r)
+{
+    auto lb = llvm::dyn_cast<mlir::RankedTensorType>(l.getType()), rb = llvm::dyn_cast<mlir::RankedTensorType>(r.getType());
+    if (lb && rb && lb.getShape() != rb.getShape())
+    {
+        if (lb.getRank() != rb.getRank()) return fail(n, "blocks of different ranks (make a 1D block 2D with tile.column or tile.row)");
+        llvm::SmallVector<int64_t> shape;
+        for (int64_t i = 0; i < lb.getRank(); i++)
+        {
+            int64_t a = lb.getDimSize(i), b = rb.getDimSize(i);
+            if (a != b && a != 1 && b != 1) return fail(n, "blocks whose shapes do not broadcast (" + std::to_string(a) + " and " + std::to_string(b) + ")");
+            shape.push_back(std::max(a, b));
+        }
+        lb = mlir::RankedTensorType::get(shape, lb.getElementType());
+    }
+    mlir::RankedTensorType shape = lb ? lb : rb;
+    if (shape)
+    {
+        l = kernel_broadcast(n, l, shape);
+        r = kernel_broadcast(n, r, shape);
+    }
+    mlir::Location at = loc(n);
+    bool f = mlir::getElementTypeOrSelf(l.getType()).isF32();
+    using namespace mlir::arith;
+    switch (op)
+    {
+        case PLUS:  return f ? (mlir::Value)builder.create<AddFOp>(at, l, r) : builder.create<AddIOp>(at, l, r);
+        case MINUS: return f ? (mlir::Value)builder.create<SubFOp>(at, l, r) : builder.create<SubIOp>(at, l, r);
+        case MULT:  return f ? (mlir::Value)builder.create<MulFOp>(at, l, r) : builder.create<MulIOp>(at, l, r);
+        case DIV:   return f ? (mlir::Value)builder.create<DivFOp>(at, l, r) : builder.create<DivSIOp>(at, l, r);
+        case MOD:   return builder.create<RemSIOp>(at, l, r);
+        case AND:   return builder.create<AndIOp>(at, l, r);
+        case OR:    return builder.create<OrIOp>(at, l, r);
+        case EQEQ: case NOTEQUAL: case LESS: case GREATER: case LESSEQ: case GREATEREQ:
+        {
+            if (f)
+            {
+                CmpFPredicate p = op == EQEQ ? CmpFPredicate::OEQ : op == NOTEQUAL ? CmpFPredicate::UNE :
+                                  op == LESS ? CmpFPredicate::OLT : op == GREATER ? CmpFPredicate::OGT :
+                                  op == LESSEQ ? CmpFPredicate::OLE : CmpFPredicate::OGE;
+                return builder.create<CmpFOp>(at, p, l, r);
+            }
+            CmpIPredicate p = op == EQEQ ? CmpIPredicate::eq : op == NOTEQUAL ? CmpIPredicate::ne :
+                              op == LESS ? CmpIPredicate::slt : op == GREATER ? CmpIPredicate::sgt :
+                              op == LESSEQ ? CmpIPredicate::sle : CmpIPredicate::sge;
+            return builder.create<CmpIOp>(at, p, l, r);
+        }
+        default:    return fail(n, "this operator in a kernel");
+    }
+}
+
+// tile.program_id, tile.arange, tile.load, tile.store; and float(x), int(x)
+mlir::Value Lowerer::kernel_call(uint32_t n)
+{
+    std::vector<uint32_t> kids = tree.children(n);
+    uint32_t callee = kids[0];
+    std::vector<uint32_t> args(kids.begin() + 1, kids.end());
+    mlir::Location at = loc(n);
+    if (tree.kind(callee) == NodeKind::TypeName && args.size() == 1)  // float(i), int(x)
+    {
+        mlir::Value x = kernel_expr(args[0]);
+        if (!ok()) return nullptr;
+        bool toFloat = tree.token(callee).kind == FLOAT_TYPE || tree.token(callee).kind == DOUBLE_TYPE;
+        mlir::Type e = mlir::getElementTypeOrSelf(x.getType());
+        mlir::Type to = toFloat ? (mlir::Type)builder.getF32Type() : builder.getI32Type();
+        if (e == to) return x;
+        if (auto b = llvm::dyn_cast<mlir::RankedTensorType>(x.getType())) to = mlir::RankedTensorType::get(b.getShape(), to);
+        if (toFloat) return builder.create<mlir::arith::SIToFPOp>(at, to, x);
+        return builder.create<mlir::arith::FPToSIOp>(at, to, x);
+    }
+    if (tree.kind(callee) != NodeKind::Member || tree.spelling(tree.children(callee)[0]) != "tile")
+        return fail(n, "this call in a kernel (tile.* and conversions only, for now)");
+    std::string method(tree.spelling(callee));
+    auto constant = [&](uint32_t a) { return int32_t(std::strtoll(std::string(tree.spelling(a)).c_str(), nullptr, 10)); };
+    if (method == "program_id")
+        return builder.create<tile::ProgramIdOp>(at, builder.getI32Type(), builder.getI32IntegerAttr(constant(args[0])));
+    if (method == "arange")
+    {
+        int32_t start = constant(args[0]), end = constant(args[1]);
+        int64_t size = int64_t(end) - start;
+        if (size <= 0 || (size & (size - 1)) != 0)
+            return fail(n, "a block of " + std::to_string(size) + " (tile.arange's size is a power of two, as Triton's)");
+        auto t = mlir::RankedTensorType::get({size}, builder.getI32Type());
+        return builder.create<tile::ArangeOp>(at, t, builder.getI32IntegerAttr(start), builder.getI32IntegerAttr(end));
+    }
+    if (method == "column" || method == "row")  // N -> N x 1, or 1 x N: tt.expand_dims
+    {
+        mlir::Value b = kernel_expr(args[0]);
+        if (!ok()) return nullptr;
+        auto t = llvm::dyn_cast<mlir::RankedTensorType>(b.getType());
+        if (!t || t.getRank() != 1) return fail(n, "tile." + method + " of a block that is not 1D");
+        int32_t axis = method == "column" ? 1 : 0;
+        llvm::SmallVector<int64_t> shape(t.getShape());
+        shape.insert(shape.begin() + axis, 1);
+        return builder.create<tile::ExpandDimsOp>(at, mlir::RankedTensorType::get(shape, t.getElementType()), b,
+                                                  builder.getI32IntegerAttr(axis));
+    }
+    if (method == "zeros")
+    {
+        llvm::SmallVector<int64_t> shape;
+        for (uint32_t a : args) shape.push_back(constant(a));
+        auto t = mlir::RankedTensorType::get(shape, builder.getF32Type());
+        return builder.create<mlir::arith::ConstantOp>(at, mlir::DenseElementsAttr::get(t, builder.getF32FloatAttr(0).getValue()));
+    }
+    if (method == "dot" || method == "dot_tf32" || method == "dot_tf32x3")
+    {
+        mlir::Value a = kernel_expr(args[0]), b = kernel_expr(args[1]), acc = kernel_expr(args[2]);
+        if (!ok()) return nullptr;
+        auto d = builder.create<tile::DotOp>(at, acc.getType(), a, b, acc,
+                                             method == "dot_tf32" ? builder.getUnitAttr() : nullptr,
+                                             method == "dot_tf32x3" ? builder.getUnitAttr() : nullptr);
+        if (mlir::failed(mlir::verify(d)))
+        {
+            d.erase();
+            return fail(n, "tile." + method + " of these blocks");
+        }
+        return d;
+    }
+    if (method == "max" || method == "sum")  // along an axis, which the result loses
+    {
+        mlir::Value b = kernel_expr(args[0]);
+        if (!ok()) return nullptr;
+        auto t = llvm::dyn_cast<mlir::RankedTensorType>(b.getType());
+        int32_t axis = constant(args[1]);
+        if (!t || axis < 0 || axis >= t.getRank()) return fail(n, "tile." + method + " along an axis the block does not have");
+        llvm::SmallVector<int64_t> shape(t.getShape());
+        shape.erase(shape.begin() + axis);
+        auto r = mlir::RankedTensorType::get(shape, t.getElementType());
+        return builder.create<tile::ReduceOp>(at, r, b, builder.getStringAttr(method), builder.getI32IntegerAttr(axis));
+    }
+    if (method == "trans")  // a 2-D block's axes swapped (tt.trans)
+    {
+        mlir::Value b = kernel_expr(args[0]);
+        if (!ok()) return nullptr;
+        auto t = llvm::dyn_cast<mlir::RankedTensorType>(b.getType());
+        if (!t || t.getRank() != 2) return fail(n, "tile.trans of a block that is not 2-D (it swaps two axes)");
+        auto r = mlir::RankedTensorType::get({t.getDimSize(1), t.getDimSize(0)}, t.getElementType());
+        return builder.create<tile::TransOp>(at, r, b);
+    }
+    if (method == "exp" || method == "sqrt")
+    {
+        mlir::Value b = kernel_expr(args[0]);
+        if (!ok()) return nullptr;
+        if (!llvm::isa<mlir::RankedTensorType>(b.getType()))
+            return fail(n, "tile." + method + " of a number (it takes a block)");
+        if (method == "sqrt") return builder.create<tile::SqrtOp>(at, b.getType(), b);
+        return builder.create<tile::ExpOp>(at, b.getType(), b);
+    }
+    if (method == "maximum" || method == "where")
+    {
+        llvm::SmallVector<mlir::Value> v;
+        for (uint32_t a : args) v.push_back(kernel_expr(a));
+        if (!ok()) return nullptr;
+        if (method == "maximum")
+        {
+            if (!kernel_common(n, v)) return nullptr;
+            return builder.create<mlir::arith::MaxNumFOp>(at, v[0], v[1]);
+        }
+        // where(mask, a, b): the values to one shape, then the mask to theirs
+        llvm::SmallVector<mlir::Value> all = {v[0], v[1], v[2]};
+        if (!kernel_common(n, llvm::MutableArrayRef<mlir::Value>(all).drop_front())) return nullptr;
+        auto shape = llvm::dyn_cast<mlir::RankedTensorType>(all[1].getType());
+        if (!shape) return fail(n, "tile.where of numbers alone (it chooses between blocks)");
+        all[0] = kernel_broadcast(n, all[0], shape);
+        if (!kernel_common(n, all)) return nullptr;
+        return builder.create<mlir::arith::SelectOp>(at, all[0], all[1], all[2]);
+    }
+    if (method == "load" || method == "store" || method == "load_int" || method == "load_bf16")
+    {
+        llvm::SmallVector<mlir::Value> v;
+        for (uint32_t a : args) v.push_back(kernel_expr(a));
+        if (!ok()) return nullptr;
+        auto offsets = llvm::dyn_cast<mlir::RankedTensorType>(v[1].getType());
+        if (!offsets) return fail(args[1], "offsets that are not a block");
+        // The mask (and a stored value) to the offsets' shape: a 64 x 1 mask of rows covers a 64 x 64 block
+        size_t mask = method == "store" ? 3 : 2;
+        for (size_t i = 2; i < v.size(); i++)
+        {
+            auto t = llvm::dyn_cast<mlir::RankedTensorType>(v[i].getType());
+            if (t && t.getShape() == offsets.getShape()) continue;
+            if (t && t.getRank() != offsets.getRank()) return fail(args[i], "a block of another rank than the offsets");
+            if (t)
+                for (int64_t d = 0; d < t.getRank(); d++)
+                    if (t.getDimSize(d) != 1 && t.getDimSize(d) != offsets.getDimSize(d))
+                        return fail(args[i], "a block that does not broadcast to the offsets' shape");
+            v[i] = kernel_broadcast(n, v[i], offsets);
+        }
+        (void)mask;
+        if (method == "load")
+        {
+            auto t = mlir::RankedTensorType::get(offsets.getShape(), builder.getF32Type());
+            return builder.create<tile::LoadOp>(at, t, v[0], v[1], v.size() > 2 ? v[2] : mlir::Value());
+        }
+        if (method == "load_int")  // the same address as int32 (tt.bitcast), then a load
+        {
+            auto i32 = builder.getI32Type();
+            mlir::Value p = builder.create<tile::PtrCastOp>(at, tile::PtrType::get(builder.getContext(), i32), v[0]);
+            auto t = mlir::RankedTensorType::get(offsets.getShape(), i32);
+            return builder.create<tile::LoadOp>(at, t, p, v[1], v.size() > 2 ? v[2] : mlir::Value());
+        }
+        if (method == "load_bf16")  // the same address as bf16 (tt.bitcast), a load, then each widened to f32
+        {
+            auto bf16 = builder.getBF16Type();
+            mlir::Value p = builder.create<tile::PtrCastOp>(at, tile::PtrType::get(builder.getContext(), bf16), v[0]);
+            auto t = mlir::RankedTensorType::get(offsets.getShape(), bf16);
+            mlir::Value x = builder.create<tile::LoadOp>(at, t, p, v[1], v.size() > 2 ? v[2] : mlir::Value());
+            auto f = mlir::RankedTensorType::get(offsets.getShape(), builder.getF32Type());
+            return builder.create<mlir::arith::ExtFOp>(at, f, x);
+        }
+        builder.create<tile::StoreOp>(at, v[0], v[1], v[2], v.size() > 3 ? v[3] : mlir::Value());
+        return nullptr;
+    }
+    return fail(n, "tile." + method);
 }
 
 bool Lowerer::contains(uint32_t n, NodeKind k)
@@ -498,6 +983,13 @@ std::vector<uint32_t> Lowerer::assigned(uint32_t from, uint32_t to)
         {
             uint32_t target = tree.children(m)[0];
             if (tree.kind(target) == NodeKind::Name) keys.push_back(in.refs[target]);
+        }
+        else if (qpu_call(m))  // a gate gives its qubit variables new values, as an assignment does
+        {
+            std::vector<uint32_t> kids = tree.children(m);
+            for (size_t a = 1; a < kids.size(); a++)
+                if (tree.kind(kids[a]) == NodeKind::Name && var_type(in.refs[kids[a]]) == TypeTable::Qubit)
+                    keys.push_back(in.refs[kids[a]]);
         }
         for (uint32_t key : keys)
             if (values.count(key) && seen.insert(key).second) vars.push_back(key);
@@ -707,6 +1199,14 @@ mlir::Value Lowerer::expr(uint32_t n)
             llvm::SmallVector<mlir::Value> got = call(n);
             return got.empty() ? nullptr : got[0];
         }
+        case NodeKind::Member:       // t.T, a tensor's transpose (its other members, and fields, are not lowered yet)
+        {
+            if (tree.spelling(n) != "T") return fail(n, "'." + std::string(tree.spelling(n)) + "'");
+            mlir::Value t = expr(tree.children(n)[0]);
+            if (!t) return nullptr;
+            if (!llvm::isa<nova::TensorType>(t.getType())) return fail(n, "'.T' of a value that is not a tensor");
+            return builder.create<nova::TransposeOp>(loc(n), t.getType(), t);
+        }
         default:                     return fail(n, "this expression");
     }
 }
@@ -812,10 +1312,33 @@ mlir::Value Lowerer::arithmetic(uint32_t n, TokenType op, mlir::Value l, mlir::V
         case PLUS:   return builder.create<mlir::arith::AddIOp>(at, l, r);
         case MINUS:  return builder.create<mlir::arith::SubIOp>(at, l, r);
         case MULT:   return builder.create<mlir::arith::MulIOp>(at, l, r);
-        case DIV:    return builder.create<mlir::arith::DivSIOp>(at, l, r);
-        case MOD:    return builder.create<mlir::arith::RemSIOp>(at, l, r);
+        case DIV:    return int_divide(n, l, r, false);
+        case MOD:    return int_divide(n, l, r, true);
         default:     return fail(n, "this operator");
     }
+}
+
+// a / b and a % b on ints, as the interpreter computes them. Dividing by zero stops the program with an error
+// (nova.check_divisor), where arith.divsi would be undefined. INT_MIN / -1 is INT_MIN, wrapping as the hardware
+// would, where LLVM's sdiv is undefined too: so the divisor is 1 in that one case, and INT_MIN / 1 is INT_MIN. And
+// a % b is a - (a / b) * b, the interpreter's form, with its wrapping (INT_MIN % -1 is 0).
+mlir::Value Lowerer::int_divide(uint32_t n, mlir::Value a, mlir::Value b, bool remainder)
+{
+    mlir::Location at = loc(n);
+    mlir::Type t = a.getType();
+    auto constant = [&](int64_t v) {
+        return builder.create<mlir::arith::ConstantOp>(at, builder.getIntegerAttr(t, v)).getResult();
+    };
+    builder.create<nova::CheckDivisorOp>(at, b);
+    int64_t min = llvm::APInt::getSignedMinValue(t.getIntOrFloatBitWidth()).getSExtValue();
+    mlir::Value isMin = builder.create<mlir::arith::CmpIOp>(at, mlir::arith::CmpIPredicate::eq, a, constant(min));
+    mlir::Value isMinusOne = builder.create<mlir::arith::CmpIOp>(at, mlir::arith::CmpIPredicate::eq, b, constant(-1));
+    mlir::Value overflow = builder.create<mlir::arith::AndIOp>(at, isMin, isMinusOne);
+    mlir::Value divisor = builder.create<mlir::arith::SelectOp>(at, overflow, constant(1), b);
+    mlir::Value quotient = builder.create<mlir::arith::DivSIOp>(at, a, divisor);
+    if (!remainder) return quotient;
+    mlir::Value product = builder.create<mlir::arith::MulIOp>(at, quotient, b);
+    return builder.create<mlir::arith::SubIOp>(at, a, product);
 }
 
 // a < b and the rest give an i1. Both sides become one type first: the wider float if either is one, else i32.
@@ -903,6 +1426,8 @@ llvm::SmallVector<mlir::Value> Lowerer::call(uint32_t n)
 {
     std::vector<uint32_t> kids = tree.children(n);
     uint32_t callee = kids[0];
+    if (qpu_call(n))  // qpu.h(q), qpu.cx(a, b), ...: the qnova dialect
+        return quantum(n, tree.spelling(callee), std::vector<uint32_t>(kids.begin() + 1, kids.end()));
     uint32_t e = tree.kind(callee) == NodeKind::Name ? in.refs[callee] : NoEntity;
     EntityKind kind = e == NoEntity ? EntityKind::None : in.entities[e].kind;
     if (kind == EntityKind::Builtin)
@@ -924,23 +1449,133 @@ llvm::SmallVector<mlir::Value> Lowerer::call(uint32_t n)
     return llvm::SmallVector<mlir::Value>(op.getResults());
 }
 
+bool Lowerer::qpu_call(uint32_t n)
+{
+    if (tree.kind(n) != NodeKind::Call) return false;
+    uint32_t callee = tree.children(n)[0];
+    if (tree.kind(callee) != NodeKind::Member) return false;
+    uint32_t base = tree.children(callee)[0];
+    uint32_t e = tree.kind(base) == NodeKind::Name ? in.refs[base] : NoEntity;
+    return e != NoEntity && in.entities[e].kind == EntityKind::Module && tree.spelling(base) == "qpu";
+}
+
+// Quantum circuits written in Nova: the qnova dialect (docs/QUANTUM.md). In Nova a gate changes the qubit variables
+// it is given, qpu.h(q), as Python libraries write it; in qnova a qubit is an SSA value each gate consumes and
+// produces, %q1 = qnova.h %q0. The same SSA construction that gives a variable a new value at each assignment gives a
+// qubit variable the gate's new value: values[q] is the qubit's current wire. A loop or an if that applies a gate
+// carries the qubit like any variable it assigns (assigned()), so the circuit's wires go through scf as block
+// arguments and results. qpu.probs is a qubit's last use: the variable holds no value after it.
+llvm::SmallVector<mlir::Value> Lowerer::quantum(uint32_t n, llvm::StringRef gate, const std::vector<uint32_t>& args)
+{
+    mlir::Location at = loc(n);
+    if (gate == "alloc") return {builder.create<qnova::AllocOp>(at).getQubit()};
+
+    // The qubits: each argument a qubit variable, its current value; then the angles, as f64
+    llvm::SmallVector<uint32_t> vars;
+    llvm::SmallVector<mlir::Value> qubits, angles;
+    for (uint32_t a : args)
+    {
+        if (tree.kind(a) == NodeKind::Name && var_type(in.refs[a]) == TypeTable::Qubit)
+        {
+            auto v = values.find(in.refs[a]);
+            if (v == values.end() || !v->second)
+            {
+                fail(a, "a qubit after qpu.probs, its last use");
+                return {};
+            }
+            vars.push_back(in.refs[a]);
+            qubits.push_back(v->second);
+        }
+        else angles.push_back(convert(a, expr(a), builder.getF64Type()));
+    }
+    if (!ok()) return {};
+
+    mlir::Operation* op = nullptr;
+    if (gate == "h") op = builder.create<qnova::HOp>(at, qubits[0]);
+    else if (gate == "x") op = builder.create<qnova::XOp>(at, qubits[0]);
+    else if (gate == "y") op = builder.create<qnova::YOp>(at, qubits[0]);
+    else if (gate == "z") op = builder.create<qnova::ZOp>(at, qubits[0]);
+    else if (gate == "s") op = builder.create<qnova::SOp>(at, qubits[0]);
+    else if (gate == "t") op = builder.create<qnova::TOp>(at, qubits[0]);
+    else if (gate == "rx") op = builder.create<qnova::RxOp>(at, qubits[0], angles[0]);
+    else if (gate == "ry") op = builder.create<qnova::RyOp>(at, qubits[0], angles[0]);
+    else if (gate == "rz") op = builder.create<qnova::RzOp>(at, qubits[0], angles[0]);
+    else if (gate == "cx") op = builder.create<qnova::CxOp>(at, qubits[0], qubits[1]);
+    else if (gate == "cz") op = builder.create<qnova::CzOp>(at, qubits[0], qubits[1]);
+    else if (gate == "swap") op = builder.create<qnova::SwapOp>(at, qubits[0], qubits[1]);
+    else if (gate == "cp") op = builder.create<qnova::CpOp>(at, qubits[0], qubits[1], angles[0]);
+    else if (gate == "measure")
+    {
+        auto m = builder.create<qnova::MeasureOp>(at, qubits[0]);
+        values[vars[0]] = m.getOut();  // the qubit after, collapsed
+        return {m.getBit()};
+    }
+    else if (gate == "expect")
+    {
+        auto e = builder.create<qnova::ExpectOp>(at, qubits[0]);
+        values[vars[0]] = e.getOut();
+        return {e.getValue()};
+    }
+    else if (gate == "gradient")  // the call lowered as usual, then made the gradient of its function
+    {
+        auto call = angles.empty() ? nullptr : angles[0].getDefiningOp<mlir::func::CallOp>();
+        if (!call)
+        {
+            fail(n, "qpu.gradient of something other than a call of a Nova function");
+            return {};
+        }
+        auto g = builder.create<qnova::GradientOp>(at, builder.getF64Type(), call.getCalleeAttr(), call.getOperands());
+        call.erase();
+        return {g.getValue()};
+    }
+    else if (gate == "probs")
+    {
+        builder.create<qnova::ProbsOp>(at, qubits);
+        for (uint32_t v : vars) values.erase(v);  // used up
+        return {};
+    }
+    else
+    {
+        fail(n, "qpu." + gate.str());
+        return {};
+    }
+
+    // The gate's results are its qubits' new values, in the order it was given them
+    for (size_t k = 0; k < vars.size(); k++) values[vars[k]] = op->getResult(k);
+    return {};
+}
+
 // The built-ins the nova dialect has ops for: print and tensor_print, zeros and ones (tensor_zeros, tensor_ones),
-// matmul, tensor_add, _sub, _mul, _div and _scale, tensor_get and tensor_set. The check pass has checked their
-// arguments' number and types; the rest of the built-ins come with their ops.
+// matmul, tensor_T, relu, sigmoid, tanh_t, tensor_sum_rows, tensor_slice_rows, mse_loss, tensor_add, _sub, _mul,
+// _div and _scale, tensor_get and tensor_set, and autograd's requires_grad, backward, tensor_grad, zero_grad and
+// grad_step. The check pass has checked their arguments' number and types; the rest of the built-ins come with their
+// ops.
 llvm::SmallVector<mlir::Value> Lowerer::builtin(uint32_t n, llvm::StringRef name, const std::vector<uint32_t>& args)
 {
-    llvm::SmallVector<mlir::Value> vals;
-    for (uint32_t a : args) vals.push_back(expr(a));
-    if (!ok()) return {};
     if (name == "print" || name == "tensor_print")
     {
         // print(a, b, ...), as Python's: a nova.print per value, each but the last followed by a space (continues);
-        // print() prints an empty line
-        if (vals.empty()) builder.create<nova::NewlineOp>(loc(n));
-        for (size_t k = 0; k < vals.size(); k++)
-            builder.create<nova::PrintOp>(loc(n), vals[k], /*continues=*/k + 1 < vals.size());
+        // a string literal is nova.print_text, its text as written (Nova has no escapes); print() prints an empty line
+        if (args.empty()) builder.create<nova::NewlineOp>(loc(n));
+        for (size_t k = 0; k < args.size(); k++)
+        {
+            bool continues = k + 1 < args.size();
+            if (tree.kind(args[k]) == NodeKind::StringLiteral)
+            {
+                std::string text(names.text(tree.token(args[k]).symbol));
+                builder.create<nova::PrintTextOp>(loc(n), builder.getStringAttr(text), continues);
+                continue;
+            }
+            mlir::Value v = expr(args[k]);
+            if (!ok()) return {};
+            builder.create<nova::PrintOp>(loc(n), v, continues);
+        }
         return {};  // print gives nothing
     }
+    if (name.starts_with("vdb_")) return vdb(n, name, args);
+    llvm::SmallVector<mlir::Value> vals;
+    for (uint32_t a : args) vals.push_back(expr(a));
+    if (!ok()) return {};
     bool zeros = name == "zeros" || name == "tensor_zeros";
     if (zeros || name == "ones" || name == "tensor_ones")  // zeros(rows, cols), or one size per dimension
     {
@@ -952,6 +1587,30 @@ llvm::SmallVector<mlir::Value> Lowerer::builtin(uint32_t n, llvm::StringRef name
         return {builder.create<nova::OnesOp>(loc(n), t, sizes)};
     }
     if (name == "matmul") return {builder.create<nova::MatmulOp>(loc(n), vals[0].getType(), vals[0], vals[1])};
+    if (name == "tensor_T") return {builder.create<nova::TransposeOp>(loc(n), vals[0].getType(), vals[0])};
+    mlir::Type type = vals.empty() ? mlir::Type() : vals[0].getType();
+    if (name == "relu") return {builder.create<nova::ReluOp>(loc(n), type, vals[0])};
+    if (name == "sigmoid") return {builder.create<nova::SigmoidOp>(loc(n), type, vals[0])};
+    if (name == "tanh_t") return {builder.create<nova::TanhOp>(loc(n), type, vals[0])};
+    if (name == "tensor_sum_rows") return {builder.create<nova::SumRowsOp>(loc(n), type, vals[0])};
+    if (name == "mse_loss") return {builder.create<nova::MseLossOp>(loc(n), type, vals[0], vals[1])};
+    if (name == "shard")  // shard(t, dim): a copy of t, split along dim over the ranks under --tensor-parallel (P4)
+    {
+        auto dim = vals[1].getDefiningOp<mlir::arith::ConstantOp>();
+        auto value = dim ? llvm::dyn_cast<mlir::IntegerAttr>(dim.getValue()) : mlir::IntegerAttr();
+        if (!value || value.getInt() < 0 || value.getInt() > 1)
+        {
+            fail(n, "a shard whose dimension is not the number 0 (rows) or 1 (columns)");
+            return {};
+        }
+        return {builder.create<nova::ShardHintOp>(loc(n), type, vals[0], builder.getI64IntegerAttr(value.getInt()))};
+    }
+    if (name == "tensor_slice_rows")  // tensor_slice_rows(t, start, end): rows start to end - 1
+    {
+        mlir::Value start = to_index(args[1], vals[1]), end = to_index(args[2], vals[2]);
+        if (!ok()) return {};
+        return {builder.create<nova::SliceRowsOp>(loc(n), type, vals[0], start, end)};
+    }
     if (name == "tensor_add" || name == "tensor_sub" || name == "tensor_mul" || name == "tensor_div" ||
         name == "tensor_scale")  // the operators' ops: tensor_add(a, b) is a + b, tensor_scale(t, k) is t * k
     {
@@ -970,8 +1629,100 @@ llvm::SmallVector<mlir::Value> Lowerer::builtin(uint32_t n, llvm::StringRef name
         if (ok()) builder.create<nova::SetOp>(loc(n), v, vals[0], at);
         return {};
     }
+    if (name == "requires_grad" || name == "backward" || name == "zero_grad")  // statements: they give nothing
+    {
+        if (name == "requires_grad") builder.create<nova::RequiresGradOp>(loc(n), vals[0]);
+        else if (name == "backward") builder.create<nova::BackwardOp>(loc(n), vals[0]);
+        else builder.create<nova::ZeroGradOp>(loc(n), vals[0]);
+        return {};
+    }
+    if (name == "tensor_grad") return {builder.create<nova::GradOp>(loc(n), vals[0].getType(), vals[0])};
+    if (name == "grad_step" || name == "adam_step")  // each changes w in place and gives w back, as the interpreter's does
+    {
+        mlir::Type element = llvm::cast<nova::TensorType>(vals[0].getType()).getElementType();
+        mlir::Value rate = convert(args[1], vals[1], element);
+        if (ok() && name == "grad_step") builder.create<nova::GradStepOp>(loc(n), vals[0], rate);
+        else if (ok()) builder.create<nova::AdamStepOp>(loc(n), vals[0], rate);
+        return {vals[0]};
+    }
     fail(n, "a call to '" + name.str() + "'");
     return {};
+}
+
+// NovaDB's built-ins (vdb_*), each one nova.vdb op: the runtime's nova_vdb_<fn>(line, texts..., args...). What each
+// argument is ('i' an int, 'd' a double, 'T' a tensor, 's' a text, which compiled code takes as a literal) and what it
+// gives back ('i', 'd', 'T', or '-' nothing). An ef a search was not given is -1: the runtime's default.
+llvm::SmallVector<mlir::Value> Lowerer::vdb(uint32_t n, llvm::StringRef name, const std::vector<uint32_t>& args)
+{
+    struct Call
+    {
+        const char* name;
+        const char* args;
+        char result;
+    };
+    static const Call calls[] = {
+        {"vdb_flat", "is", 'i'},         {"vdb_hnsw", "is", 'i'},        {"vdb_open", "s", 'i'},
+        {"vdb_load", "s", 'i'},          {"vdb_add", "iT", 'i'},         {"vdb_search", "iTii", 'T'},
+        {"vdb_save", "is", '-'},         {"vdb_len", "i", 'i'},          {"vdb_free", "i", '-'},
+        {"vdb_auto", "isdd", 'i'},       {"vdb_budget", "id", '-'},      {"vdb_bytes", "i", 'd'},
+        {"vdb_delete", "ii", '-'},       {"vdb_live", "i", 'i'},         {"vdb_set_tag", "iii", '-'},
+        {"vdb_search_tagged", "iTiii", 'T'}, {"vdb_quantize", "i", '-'},
+    };
+    const Call* call = nullptr;
+    for (const Call& c : calls)
+    {
+        if (name == c.name) call = &c;
+    }
+    if (!call)
+    {
+        fail(n, "a call to '" + name.str() + "'");
+        return {};
+    }
+    llvm::StringRef kinds = call->args;
+    llvm::SmallVector<mlir::Attribute> texts;
+    llvm::SmallVector<mlir::Value> operands;
+    mlir::Type tensor = nova::TensorType::get(builder.getContext(), builder.getF64Type());
+    auto kind = [&](char c) -> mlir::Type {
+        if (c == 'T') return tensor;
+        if (c == 'd') return builder.getF64Type();
+        return builder.getI32Type();
+    };
+    for (size_t k = 0; k < kinds.size(); k++)
+    {
+        if (k >= args.size())  // only a search's ef may be left out (the check pass made sure)
+        {
+            operands.push_back(builder.create<mlir::arith::ConstantOp>(loc(n), builder.getI32IntegerAttr(-1)));
+            continue;
+        }
+        if (kinds[k] == 's')
+        {
+            if (tree.kind(args[k]) != NodeKind::StringLiteral)
+            {
+                fail(args[k], "a vdb_* text that is not a literal (compiled code takes the metric and the path as "
+                              "written)");
+                return {};
+            }
+            texts.push_back(builder.getStringAttr(names.text(tree.token(args[k]).symbol)));
+            continue;
+        }
+        mlir::Value v = expr(args[k]);
+        if (!ok()) return {};
+        mlir::Type want = kind(kinds[k]);
+        if (kinds[k] == 'i' && llvm::isa<mlir::FloatType>(v.getType()))
+        {
+            v = builder.create<mlir::arith::FPToSIOp>(loc(args[k]), want, v);
+        }
+        operands.push_back(convert(args[k], v, want));
+        if (!ok()) return {};
+    }
+    llvm::SmallVector<mlir::Type> results;
+    if (call->result != '-')
+    {
+        results.push_back(kind(call->result));
+    }
+    auto op = builder.create<nova::VdbOp>(loc(n), results, builder.getStringAttr(name.drop_front(4)),
+                                          builder.getArrayAttr(texts), operands);
+    return llvm::SmallVector<mlir::Value>(op->getResults());
 }
 
 // t[i, j], to read or write: the tensor, then each subscript as an index. Only a tensor's elements so far.
@@ -1026,4 +1777,45 @@ mlir::OwningOpRef<mlir::ModuleOp> nova::lower_to_mlir(mlir::MLIRContext& context
                                                       std::string& error)
 {
     return Lowerer(context, tree, checked, file).run(error);
+}
+
+// The front end as the interpreter's driver runs it (main.cc), without imports for now, then lowering, then MLIR's
+// verifier as a last check on lowering itself
+mlir::OwningOpRef<mlir::ModuleOp> nova::lower_file(mlir::MLIRContext& context, const std::string& path,
+                                                   std::string& error)
+{
+    std::ifstream file(path, std::ios::binary);
+    if (!file)
+    {
+        error = "cannot open '" + path + "'";
+        diagnostics.report_at(DiagCode::FileNotFound, path, 0, error);
+        return nullptr;
+    }
+    std::stringstream source;
+    source << file.rdbuf();
+
+    // Errors go to the diagnostics engine (the caller prints them); a run with errors stops before lowering
+    std::vector<LexToken> tokens = scan_program(source.str(), path);
+    ParseTree tree = build_parse_tree(tokens);
+    CheckResult checked;
+    if (!diagnostics.has_errors()) checked = check_tree(tree);
+    if (diagnostics.has_errors())
+    {
+        error = "the program has errors";
+        return nullptr;
+    }
+
+    // The dialects lowering writes: their ops can be made only once they are loaded
+    context.loadDialect<nova::NovaDialect, qnova::QNovaDialect, tile::TileDialect, mlir::arith::ArithDialect, mlir::func::FuncDialect,
+                        mlir::scf::SCFDialect, mlir::ub::UBDialect>();
+    mlir::OwningOpRef<mlir::ModuleOp> module = lower_to_mlir(context, tree, checked, path, error);
+    if (!module) return nullptr;
+    // Every op's own verifier, and SSA's rule that a value is defined before it is used. A failure here is a bug
+    // in LowerTree.cpp, not in the program.
+    if (mlir::failed(mlir::verify(*module)))
+    {
+        error = "lowering made invalid MLIR (a bug in nova-lower)";
+        return nullptr;
+    }
+    return module;
 }

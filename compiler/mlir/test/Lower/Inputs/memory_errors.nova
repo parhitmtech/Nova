@@ -1,0 +1,9 @@
+# Errors in budgets (Lower/memory.nova)
+
+@memory(80 GB)
+def f():
+    pass
+
+@memory(1 MiB)
+ignite:
+    f()

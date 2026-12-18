@@ -1,0 +1,18 @@
+# RUN: nova-compile %S/../../../../examples/kernels/decode.nova --emit=ttir -o %t.ttir && FileCheck %s < %t.ttir
+#
+# Decode attention over NovaLM's paged KV cache (examples/kernels/decode.nova; docs/KERNELS.md, D4) as Triton IR: the
+# int32 block table and lengths read through tt.bitcast of a pointer (tile.load_int), a masked int load defaulting to
+# 0, each position's block looked up in the loop, and the online softmax over one query row (sums, no tt.dot).
+
+# CHECK: tt.func public @decode(
+# CHECK: tt.bitcast %arg4 : !tt.ptr<f32> -> !tt.ptr<i32>
+# CHECK: scf.for
+# CHECK: arith.divsi %{{.*}}, %{{.*}} : tensor<64xi32>
+# CHECK: tt.bitcast %arg3 : !tt.ptr<f32> -> !tt.ptr<i32>
+# CHECK: arith.constant dense<0> : tensor<64xi32>
+# CHECK: tt.load %{{.*}}, %{{.*}}, %{{.*}} : tensor<64x!tt.ptr<i32>>
+# CHECK: arith.remsi %{{.*}}, %{{.*}} : tensor<64xi32>
+# CHECK: tt.load %{{.*}}, %{{.*}}, %{{.*}} : tensor<64x64x!tt.ptr<f32>>
+# CHECK: "tt.reduce"
+# CHECK-NOT: tt.dot
+# CHECK: tt.store

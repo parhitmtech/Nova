@@ -70,11 +70,12 @@ STRING = '"' { any character except '"' and a line break } '"' ;
 ignite  def     struct  class   extends self    return
 if      elif    else    while   do      for     switch  case    default break   continue
 and     or      not     true    false
-int     float   double  bool    string  Tensor
+int     float   double  bool    string  Tensor  qubit
 print   input   array   import
 ```
 
-`pass` and `none` are not keywords: `pass` is a statement when it is the only word on its line, and `none` is a name
+`qubit` is the type of a qubit, and `qpu` (the module of quantum gates: `qpu.alloc()`, `qpu.h(q)`, `qpu.measure(q)`)
+is a name the compiler declares, like `hf` and `sol`. `pass` and `none` are not keywords: `pass` is a statement when it is the only word on its line, and `none` is a name
 the compiler declares (the object that is no object). `vector`, `map`, `hf` and `sol` are names the compiler
 declares too, and `orbit` is read before the scanner runs (see [Modules](#modules)). `import` is reserved so that
 it can be reported (E0303).
@@ -104,7 +105,8 @@ parsing: one entry point, after every definition (or a `def main()` with no para
 ### Functions
 
 ```ebnf
-function     = "def" NAME "(" [ parameter { "," parameter } ] ")" [ "->" type { "," type } ] block ;
+function     = [ budget NEWLINE ] "def" NAME "(" [ parameter { "," parameter } ] ")" [ "->" type { "," type } ] block ;
+budget       = "@" "memory" "(" NUMBER [ NAME ] ")" ;      (* @memory(80 GiB) *)
 parameter    = "self"
              | NAME                                      (* untyped: the function is generic *)
              | type NAME ;
@@ -113,6 +115,10 @@ parameter    = "self"
 A parameter is untyped when it is a lone name, the next token being `,` or `)`. A function with an untyped parameter
 is generic: it is compiled once for each combination of argument types it is called with. `-> int, int` declares a
 function that returns two values.
+
+A budget, `@memory(80 GiB)`, is the most memory the function may need while it runs. Its unit is `B`, `KiB`, `MiB`,
+`GiB` or `TiB` (bytes if none is written). `@` starts no statement elsewhere, so a line that starts with it is a budget,
+not a matrix product. `nova-compile` checks the budget before the program runs (docs/MEMORY_BUDGETS.md, 5.4).
 
 ### Structs and classes
 
@@ -134,7 +140,7 @@ with type parameters (`class Box<T>`) is generic.
 
 ```ebnf
 type         = type_name [ "<" type { "," type } ">" ] ;
-type_name    = "int" | "float" | "double" | "bool" | "string" | "Tensor" | NAME ;
+type_name    = "int" | "float" | "double" | "bool" | "string" | "Tensor" | "qubit" | NAME ;
 ```
 
 `vector<int>`, `map<string, vector<int>>`, `Box<Point>`. `>>` is never one token, so nested type arguments need no

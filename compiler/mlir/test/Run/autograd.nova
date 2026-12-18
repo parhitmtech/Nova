@@ -1,0 +1,53 @@
+# RUN: nova-compile %s --run | FileCheck %s
+#
+# backward compiled: --nova-autodiff writes the backward pass out as nova ops, and the gradients are the
+# interpreter's: the CHECK lines are what the interpreter prints for this file
+
+# CHECK: {{\[\[}}0.2500, 0.0000, 0.0000],
+# CHECK-NEXT:  [0.0000, -0.3000, 0.0000]]
+# CHECK-NEXT: [0.7500, 1.3000, 1.0000]
+# CHECK-NEXT: {{\[\[}}2.2500, 4.0000, 2.0000],
+# CHECK-NEXT:  [2.0000, 1.7000, -1.0000]]
+# CHECK-NEXT: {{\[\[}}0.7750, 1.6000, 0.8000],
+# CHECK-NEXT:  [0.8000, 0.8300, -0.4000]]
+# CHECK-NEXT: {{\[\[}}0.0000, 0.0000, 0.0000],
+# CHECK-NEXT:  [0.0000, 0.0000, 0.0000]]
+# CHECK-NEXT: {{\[\[}}0.0942, 0.1945, 0.0973],
+# CHECK-NEXT:  [0.0973, 0.1009, -0.0486]]
+# CHECK-NEXT: 0.094222 0.100909 -0.048631
+# CHECK-NEXT: 0.750000 1.300000 1.000000
+
+ignite:
+    Tensor w = ones(2, 3)
+    w[0, 1] = 2.0
+    w[1, 2] = -0.5
+    Tensor x = ones(2, 3)
+    x[0, 0] = 3.0
+    x[1, 1] = 0.25
+    Tensor bias = ones(1, 3)
+    bias[0, 2] = 4.0
+    requires_grad(w)
+    requires_grad(bias)
+    # every op the compiler differentiates so far, a broadcast row among them
+    Tensor y = (w * x + bias) / (x + 1.0) - w * 0.5
+    backward(y)
+    print(tensor_grad(w))
+    print(tensor_grad(bias))
+    # a second backward adds to the gradients; grad_step uses them and sets them to zero
+    Tensor z = w * w
+    backward(z)
+    print(tensor_grad(w))
+    grad_step(w, 0.1)
+    print(w)
+    print(tensor_grad(w))
+    # a training loop: w moves toward t
+    Tensor t = zeros(2, 3)
+    for (int i = 0; i < 20; i += 1):
+        Tensor d = w - t
+        Tensor loss = d * d
+        backward(loss)
+        grad_step(w, 0.05)
+    print(w)
+    print(w[0, 0], w[1, 1], w[1, 2])
+    Tensor g = tensor_grad(bias)
+    print(g[0, 0], g[0, 1], g[0, 2])

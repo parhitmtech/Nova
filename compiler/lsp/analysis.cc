@@ -86,11 +86,24 @@ namespace
         {"wait", "sol.wait(job)"}, {"predict", "sol.predict(job, input) -> string"}, {"save", "sol.save(job, path)"},
         {"set_key", "sol.set_key(path)"},
     };
+    // NovaQuantum's quantum gates, as the check pass knows them (check_types.cc)
+    const Builtin qpuMethods[] = {
+        {"alloc", "qpu.alloc() -> qubit: a fresh qubit, |0>"}, {"h", "qpu.h(q): Hadamard"}, {"x", "qpu.x(q): Pauli X"},
+        {"y", "qpu.y(q): Pauli Y"}, {"z", "qpu.z(q): Pauli Z"}, {"s", "qpu.s(q): phase S"}, {"t", "qpu.t(q): phase T"},
+        {"rx", "qpu.rx(q, theta): rotation about X, in radians"}, {"ry", "qpu.ry(q, theta): rotation about Y"},
+        {"rz", "qpu.rz(q, theta): rotation about Z"}, {"cx", "qpu.cx(control, target): controlled X"},
+        {"cz", "qpu.cz(a, b): controlled Z"}, {"swap", "qpu.swap(a, b)"},
+        {"cp", "qpu.cp(control, target, theta): controlled phase"},
+        {"measure", "qpu.measure(q) -> bool: measures q, which collapses to the result"},
+        {"probs", "qpu.probs(q, ...): prints the probability of each basis state"},
+        {"expect", "qpu.expect(q) -> double: the expectation of Z on q, exactly"},
+        {"gradient", "qpu.gradient(f(x, ...)) -> double: df/dx by the parameter-shift rule"},
+    };
     const char* const keywords[] = {
         "ignite", "def", "struct", "class", "extends", "self", "return", "if", "elif", "else", "while", "do", "for",
         "switch", "case", "default", "break", "continue", "pass", "and", "or", "not", "true", "false", "orbit", "none",
     };
-    const char* const typeKeywords[] = {"int", "float", "double", "bool", "string", "Tensor"};
+    const char* const typeKeywords[] = {"int", "float", "double", "bool", "string", "Tensor", "qubit"};
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -261,7 +274,7 @@ uint32_t Analysis::enclosing(Position at, bool wantFunction) const
 
 string Analysis::signature_of(uint32_t fn, vector<string>* params) const
 {
-    vector<uint32_t> kids = tree->children(fn);  // ParamList, ReturnTypes if written, Block
+    vector<uint32_t> kids = tree->children(fn);  // ParamList, ReturnTypes if written, Memory if written, Block
     string s = "def " + spelling(fn) + "(";
     bool first = true;
     for (uint32_t p : tree->children(kids[0]))
@@ -274,7 +287,7 @@ string Analysis::signature_of(uint32_t fn, vector<string>* params) const
         first = false;
     }
     s += ")";
-    if (kids.size() == 3)
+    if (tree->kind(kids[1]) == NodeKind::ReturnTypes)
     {
         vector<uint32_t> rets = tree->children(kids[1]);
         s += " -> ";
@@ -437,6 +450,20 @@ HoverInfo Analysis::hover(Position at, bool& found) const
         }
         const Builtin* list = nullptr;
         size_t count = 0;
+        if (tree->kind(value) == NodeKind::Name && spelling(value) == "qpu")
+        {
+            list = qpuMethods;
+            count = sizeof qpuMethods / sizeof *qpuMethods;
+            for (size_t i = 0; i < count; i++)
+            {
+                if (name == list[i].name)
+                {
+                    h.code = list[i].detail;
+                    h.detail = "quantum gate";
+                    return h;
+                }
+            }
+        }
         if (r.kind == Receiver::Vector) { list = vectorMethods; count = sizeof vectorMethods / sizeof *vectorMethods; }
         if (r.kind == Receiver::Map) { list = mapMethods; count = sizeof mapMethods / sizeof *mapMethods; }
         if (r.kind == Receiver::Tensor) { list = tensorMembers; count = sizeof tensorMembers / sizeof *tensorMembers; }
@@ -492,7 +519,9 @@ HoverInfo Analysis::hover(Position at, bool& found) const
                 return h;
             case EntityKind::Module:
                 h.code = "module " + name;
-                h.detail = name == "hf" ? "built-in: Hugging Face models" : "built-in: training on the SOL cluster's GPUs";
+                h.detail = name == "hf" ? "built-in: Hugging Face models"
+                         : name == "qpu" ? "built-in: quantum gates, compiled for neutral-atom hardware (nova-compile)"
+                                         : "built-in: training on the SOL cluster's GPUs";
                 return h;
             case EntityKind::None: h.code = "none"; h.detail = "the object that is no object"; return h;
         }
@@ -629,7 +658,7 @@ Analysis::Receiver Analysis::resolve_chain(const vector<string>& chain, Position
             r.entity = result.refs[cls];
         }
     }
-    else if (chain[0] == "hf" || chain[0] == "sol")
+    else if (chain[0] == "hf" || chain[0] == "sol" || chain[0] == "qpu")
     {
         r.kind = Receiver::Module;
         r.module = chain[0];
@@ -687,6 +716,7 @@ void Analysis::add_members(const Receiver& r, vector<CompletionItem>& out) const
         case Receiver::Tensor: add_list(tensorMembers, sizeof tensorMembers / sizeof *tensorMembers, CompletionKind::Field); return;
         case Receiver::Module:
             if (r.module == "hf") add_list(hfMethods, sizeof hfMethods / sizeof *hfMethods, CompletionKind::Method);
+            else if (r.module == "qpu") add_list(qpuMethods, sizeof qpuMethods / sizeof *qpuMethods, CompletionKind::Method);
             else add_list(solMethods, sizeof solMethods / sizeof *solMethods, CompletionKind::Method);
             return;
         case Receiver::None: return;
@@ -750,6 +780,7 @@ vector<CompletionItem> Analysis::complete(const string& text, Position at) const
     add("map", CompletionKind::Type, "map<K, V>");
     add("hf", CompletionKind::Module, "Hugging Face models");
     add("sol", CompletionKind::Module, "training on the SOL cluster");
+    add("qpu", CompletionKind::Module, "quantum gates");
     for (const auto& op : TENSOR_OP_MAP) add(op.first, CompletionKind::Function, "built-in tensor function");
     return out;
 }

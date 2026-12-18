@@ -248,6 +248,54 @@ Tensor built-ins lose the `tensor_` prefix: `zeros`, `ones`, `randn`, `xavier`, 
 `backward`, ... Method forms are also available: `t.sum(0)`, `t.reshape(6, -1)`, `t.grad`.
 `hf.*` and `sol.*` stay as they are.
 
+The vector database, NovaDB (`compiler/third_party/NovaDB`), for retrieval: an index is an `int` handle, and a vector
+or a query is a tensor of `dim` elements.
+
+```
+int db = vdb_hnsw(384, "cosine")       # or vdb_flat(dim, metric): exact; metrics "l2", "ip", "cosine"
+int id = vdb_add(db, embedding)         # its id: the number of vectors before it
+Tensor hits = vdb_search(db, q, 10)     # 10 x 2: each row an id and its distance, nearest first
+Tensor more = vdb_search(db, q, 10, 200)  # ef, HNSW's beam while searching (64 unless given): recall for speed
+vdb_save(db, "docs.nvdb")               # one file, replaced atomically
+int file = vdb_open("docs.nvdb")        # mapped read-only: opened in milliseconds, searched in place
+int again = vdb_load("docs.nvdb")       # read into memory, to add to
+print(vdb_len(db))
+vdb_free(db)
+```
+
+Budgets, the choice of index, deletes, tags and quantization (NovaDB V4 and V5):
+
+```
+int db = vdb_auto(384, "cosine", 100000, 50000)  # flat or HNSW, whichever costs fewer distances for that many
+vdb_budget(db, 64000000)                          # an add that would pass 64 MB stops the program (R0013)
+double bytes = vdb_bytes(db)
+vdb_delete(db, id)                                # never returned again; vdb_live(db) counts the rest
+vdb_set_tag(db, id, 7)                            # a number a search can be limited to
+Tensor mine = vdb_search_tagged(db, q, 10, 7)     # among tag 7's vectors only
+vdb_quantize(db)                                  # one byte an element: a quarter of the vectors' bytes
+```
+
+Compiled code (nova-compile) runs the same built-ins as `nova.vdb` ops, calls of NovaDB through the runtime; its
+metrics and paths must be string literals there. A failure (an unknown metric, a vector of the wrong size, a missing
+or damaged file, a freed handle, an add past the budget or to a quantized index) stops the program with R0013. NovaDB is built in when the compiler is built with Rust's cargo installed; without it, every `vdb_*` call
+stops with R0013 saying so.
+
+Language models, NovaLM (`compiler/third_party/NovaLM`): a model is an `int` handle, opened from a Nova weights file
+(`novalm convert` makes one from a model on the Hugging Face Hub; Llama-architecture models, such as SmolLM2).
+
+```
+int lm = lm_open("smollm2-135m.nvw")             # mapped: opened in milliseconds
+string answer = lm_generate(lm, prompt, 64)      # the greedy continuation, up to 64 tokens
+Tensor e = lm_embed(lm, "a passage")             # 1 x hidden: for vdb_add and vdb_search, in retrieval
+int n = lm_tokens(lm, text)                      # how many tokens the text is
+int t = lm_budget_tokens(lm, 1073741824)         # tokens of keys and values a 1 GiB budget holds beside the weights
+lm_free(lm)
+```
+
+`examples/rag.nova` puts the two together: passages embedded and stored in NovaDB, the nearest retrieved for a
+question, and the model asked to answer with it in front. A failure (a missing or damaged model file, a prompt past
+the model's context, a freed handle) stops the program with R0014.
+
 ## 10. Modules
 
 One keyword, `orbit`, for both the standard library and your own files:
@@ -321,6 +369,23 @@ orbit std.math              # abs, min, max, clamp: generic, for int, float and 
 ```
 
 ML libraries stay under `novatorch` (`orbit novatorch.nn`, `orbit novatorch.optim`).
+
+Quantum circuits use the built-in `qpu` module and the `qubit` type, and compile to native code only
+(`nova-compile`; [QUANTUM.md](QUANTUM.md)):
+
+```python
+qubit a = qpu.alloc()            # a fresh qubit, |0>
+qubit b = qpu.alloc()
+qpu.h(a)                         # gates change the qubits they are given: h x y z s t, rx ry rz (q, angle),
+qpu.cx(a, b)                     #   cx cz swap (a, b), cp (a, b, angle)
+bool m = qpu.measure(a)
+if (m):
+    qpu.x(b)
+qpu.probs(b)                     # prints each basis state's probability: |0>: 0.5000 ...
+```
+
+A qubit cannot be copied (no-cloning): it starts from `qpu.alloc()`, is never assigned, and is not passed to
+functions; a gate takes each qubit once.
 
 ## 11. Today -> target
 

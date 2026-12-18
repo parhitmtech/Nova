@@ -1,0 +1,16 @@
+# Build outputs of the GPU simulator (make)
+qsim_bench
+dropin_check_cpu
+dropin_check_gpu
+dropin_*.txt
+qsim-*.out
+*.o
+*.a
+# The collectives (dist/, make)
+dist/ring_check
+dist/rail_check
+dist/nodes_bench
+dist/dist_bench
+dist/nova-dist-*.out
+dist/nova-nodes-*.out
+dist/nccl-*.log

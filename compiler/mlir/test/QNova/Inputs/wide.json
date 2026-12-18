@@ -1,0 +1,9 @@
+{
+  "name": "wide-radii",
+  "grid": {"width": 4},
+  "interaction_radius": 2,
+  "blockade_radius": 3,
+  "aod": {"move_site_ns": 2000, "pickup_ns": 5000},
+  "time_ns": {"raman_pi": 800, "rydberg": 300, "measure": 500000},
+  "fidelity": {"cz": 0.995, "t2_s": 1.5}
+}

@@ -9,6 +9,7 @@
 // is a known class, and "Box<int>(5)" is a call because a '(' follows the type arguments.
 
 #include <cstdint>
+#include <optional>
 #include <ostream>
 #include <string>
 #include <string_view>
@@ -19,10 +20,17 @@ enum class NodeKind : uint8_t
 {
     // the file and its definitions
     File,               // children: the definitions and the ignite block, in order 
-    FunctionDecl,       // token: the name. children: ParamList, ReturnTypes if written, Block
+    FunctionDecl,       // token: the name. children: ParamList, ReturnTypes if written, Memory, Kernel and Fidelity if
+                        // written, Block
     ParamList,          // token: '('. children: Param...
     Param,              // token: the name, or 'self'. children: its type, if written
     ReturnTypes,        // token: '->'. children: one type per value returned
+    Memory,             // @memory(80 GiB), the line before a def: its budget. token: the amount (the unit, if
+                        // written, is the token after it). A child of the FunctionDecl, so the parameters stay first
+    Kernel,             // @kernel, the line before a def: a GPU kernel, compiled to Triton IR (docs/KERNELS.md).
+                        // token: 'kernel'
+    Fidelity,           // @fidelity(0.9), the line before a def: the least estimated fidelity of its circuit on the
+                        // machine. token: the number
     StructDecl,         // token: the name. children: FieldDecl...
     ClassDecl,          // token: the name. children: TypeParams and Extends if written, then FieldDecl / FunctionDecl
     TypeParams,         // token: '<'. children: TypeParam...
@@ -105,5 +113,12 @@ class ParseTree
 // Parses a whole file's tokens. Errors go to the diagnostics engine; after one, the parser goes on at the next
 // statement, and the statement that failed is an Error node.
 ParseTree build_parse_tree(const std::vector<LexToken>& tokens);
+
+// The bytes of the budget @memory(80 GiB) whose amount is tokens[amount]: 80 << 30. The unit is B, KiB, MiB, GiB or
+// TiB, and bytes if none is written. nullopt if the unit is another, or the bytes do not fit in 64 bits.
+std::optional<int64_t> memory_bytes(const std::vector<LexToken>& tokens, uint32_t amount);
+
+// The fidelity of @fidelity(0.9) whose number is tokens[number]; nullopt unless above 0 and at most 1
+std::optional<double> fidelity_value(const std::vector<LexToken>& tokens, uint32_t number);
 
 #endif  // NOVA_PARSE_TREE_H
