@@ -1,10 +1,11 @@
 // The ring's collectives on a node's GPUs against NCCL's (docs/DISTRIBUTED.md, P1):
 //     ./dist_bench [--ranks N] [--nccl PATH/libnccl.so.2] [--piece FLOATS]
-// For each operation and size (4 KB to 1GB), both are run on the same buffers, every result is checked exactly (the
-// data are small integers, so float sums are exact whatever the order), and the bus bandwidth is reported as NCCL's
-// tests report it: bytes / time x 2(N - 1)/N for all-reduce, x (N - 1)/N for reduce-scatter and all-gather, the data
-// each link carried, comparable across N. NCCL is opened at run time (PyTorch's wheel ships libnccl.so.2), so nothing
-// links against it, and without it the ring is still measured.
+// For each operation and size (4 KB to 1 GB), the ring, the direct exchange (P5, where every pair of GPUs is linked)
+// and NCCL's are run on the same buffers, every result is checked exactly (the data are small integers, so float
+// sums are exact whatever the order), and the bus bandwidth is reported as NCCL's tests report it: bytes / time x
+// 2(N - 1)/N for all-reduce, x (N - 1)/N for reduce-scatter and all-gather, the data each link carried, comparable
+// across N. NCCL is opened at run time (PyTorch's wheel ships libnccl.so.2), so nothing links against it, and
+// without it the ring is still measured.
 #include "dist.h"
 #include <cuda_runtime.h>
 #include <dlfcn.h>
@@ -200,7 +201,8 @@ int main(int argc, char** argv)
     int failures = 0;
     for (int op = 0; op < 3; op++) {
         double factor = (op == NOVA_DIST_ALL_REDUCE ? 2.0 : 1.0) * (ranks - 1) / ranks;
-        printf("\n%-15s %10s  %14s  %14s  %s\n", names[op], "bytes", "ring GB/s", "NCCL GB/s", "results");
+        printf("\n%-15s %10s  %14s  %14s  %14s  %s\n", names[op], "bytes", "ring GB/s", "direct GB/s", "NCCL GB/s",
+               "results");
         for (size_t bytes = 4096; bytes <= largest * sizeof(float); bytes *= 4) {
             size_t n = bytes / sizeof(float);
             n -= n % ranks;  // equal chunks, as NCCL needs
@@ -220,8 +222,23 @@ int main(int argc, char** argv)
             }
             std::sort(t.begin(), t.end());
             double ring = n * sizeof(float) / t[reps / 2] * factor / 1e9;
-            double ref = 0;
-            bool nok = true;
+            double direct = 0, ref = 0;
+            bool dok = true, nok = true;
+            if (nova_dist_direct(d)) {
+                fill(o, b.data(), host, n, ranks);
+                nova_dist_run_direct(d, o, b.data(), n);
+                nova_dist_wait(d);
+                dok = right(o, b.data(), host, n, ranks);
+                t.clear();
+                for (int k = 0; k < reps; k++) {
+                    double t0 = now();
+                    nova_dist_run_direct(d, o, b.data(), n);
+                    nova_dist_wait(d);
+                    t.push_back(now() - t0);
+                }
+                std::sort(t.begin(), t.end());
+                direct = n * sizeof(float) / t[reps / 2] * factor / 1e9;
+            }
             if (have_nccl) {
                 fill(o, b.data(), host, n, ranks);
                 run_nccl(nccl, o, b.data(), n, ranks);
@@ -235,9 +252,9 @@ int main(int argc, char** argv)
                 std::sort(t.begin(), t.end());
                 ref = n * sizeof(float) / t[reps / 2] * factor / 1e9;
             }
-            failures += !ok + !nok;
-            printf("%-15s %10zu  %14.1f  %14.1f  %s\n", "", n * sizeof(float), ring, ref,
-                    ok && nok ? "exact" : (!ok ? "RING WRONG" : "NCCL WRONG"));
+            failures += !ok + !dok + !nok;
+            printf("%-15s %10zu  %14.1f  %14.1f  %14.1f  %s\n", "", n * sizeof(float), ring, direct, ref,
+                    ok && dok && nok ? "exact" : (!ok ? "RING WRONG" : !dok ? "DIRECT WRONG" : "NCCL WRONG"));
         }
     }
     nova_dist_close(d);

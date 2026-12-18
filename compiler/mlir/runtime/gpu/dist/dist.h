@@ -21,6 +21,12 @@ extern "C" {
     int nova_dist_run(nova_dist *d, nova_dist_op op, float **buffers, size_t n, size_t piece);
     int nova_dist_wait(nova_dist *d);
 
+    // Whether every GPU can read every other's memory, and the operation done directly then (P5): each GPU takes what it
+    // needs from all the others at once, over all its links, in one step for a reduce-scatter or an all-gather and two
+    // for an all-reduce. Returns and waits as nova_dist_run.
+    int nova_dist_direct(const nova_dist *d);
+    int nova_dist_run_direct(nova_dist *d, nova_dist_op op, float **buffers, size_t n);
+
     #ifdef __cplusplus
 }
 #endif
