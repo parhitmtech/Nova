@@ -8,5 +8,7 @@ qsim-*.out
 *.a
 # The collectives (dist/, make)
 dist/ring_check
+dist/rail_check
+dist/nodes_bench
 dist/dist_bench
 dist/nova-dist-*.out
